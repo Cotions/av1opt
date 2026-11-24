@@ -305,6 +305,13 @@ fn set_right(report: &Path, allow_zfs: bool, held: &mut Vec<Lock>) -> Result<Opt
         let Ok(r) = read_report(report) else { break };
         let ledger = crate::ledger::current();
         if let Some((fixed, what)) = stranded(report, &r, &ledger, true) {
+            // An undo's report is written in its folder as the undo itself would have: not on
+            // ZFS without `allow_zfs`. A replacement's is rewritten wherever it is.
+            if what == Stranded::Undone {
+                let folder = crate::files::folder_of(report);
+                crate::fsguard::ensure_writable_location(folder, allow_zfs)
+                    .with_context(|| format!("this original was put back, and its report still says replaced; setting that right rewrites the report in {}, which is not done there without --allow-zfs", folder.display()))?;
+            }
             write_report_held(report, &fixed, held).context("the report is behind what av1opt's record and the files show, and could not be set right")?;
             done = Some(what);
         } else if let Some(cut) = CutOff::of(report, &r, &ledger, true) {
@@ -749,7 +756,12 @@ impl CutOff {
                 bail!("{} is not the AV1 file av1opt recorded, so it was left where it is", from.display());
             }
             clear_left_behind(to);
-            move_open(&file, from, to, self.output_bytes)?;
+            // Out of the library it is the user's own file that moves; into it, see `move_to_keep`.
+            if to == self.dest {
+                move_to_keep(&file, from, to, self.output_bytes, &self.output_sha256)?;
+            } else {
+                move_open(&file, from, to, self.output_bytes)?;
+            }
             sync_dir(&folder(to));
             Ok(())
         };
@@ -1267,22 +1279,73 @@ fn move_open(file: &OpenFile, from: &Path, to: &Path, bytes: u64) -> Result<Move
     }
     match land(from, to, file) {
         Ok(()) => Ok(Moved::Renamed),
-        Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
-            let part = staging_name(to);
-            clear_left_behind(to);
-            let copy = copy_new(file, &part, bytes)?;
-            land(&part, to, &copy).inspect_err(|_| drop(std::fs::remove_file(&part))).with_context(|| format!("cannot name the copy {}", to.display()))?;
-            // The copy's name on the drive before the only other name goes.
-            sync_dir(crate::files::folder_of(to));
-            crate::signals::stop_point("move:copied");
-            if !file.is_at(from) {
-                eprintln!("warning: copied, but {} is another file by now, so it was left there", from.display());
-            } else if let Err(e) = std::fs::remove_file(from) {
-                eprintln!("warning: copied, but could not remove {}: {e}", from.display());
-            }
-            Ok(Moved::Copied(copy))
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => move_by_copy(file, from, to, bytes, None),
         Err(e) => Err(e).with_context(|| format!("cannot move {} to {}", from.display(), to.display())),
+    }
+}
+
+/// The copying half of [`move_open`]: a copy under a hidden name beside `to`, named `to` once it
+/// is whole, and then the file at `from` removed if that is still `file`. With `hash`, the copy
+/// has to hold those bytes (see [`copy_checked`]).
+fn move_by_copy(file: &OpenFile, from: &Path, to: &Path, bytes: u64, hash: Option<&str>) -> Result<Moved> {
+    let part = staging_name(to);
+    clear_left_behind(to);
+    let copy = match hash {
+        Some(hash) => copy_checked(file, &part, bytes, hash)?,
+        None => copy_new(file, &part, bytes)?,
+    };
+    land(&part, to, &copy).inspect_err(|_| drop(std::fs::remove_file(&part))).with_context(|| format!("cannot name the copy {}", to.display()))?;
+    // The copy's name on the drive before the only other name goes.
+    sync_dir(crate::files::folder_of(to));
+    crate::signals::stop_point("move:copied");
+    if !file.is_at(from) {
+        eprintln!("warning: copied, but {} is another file by now, so it was left there", from.display());
+    } else if let Err(e) = std::fs::remove_file(from) {
+        eprintln!("warning: copied, but could not remove {}: {e}", from.display());
+    }
+    Ok(Moved::Copied(copy))
+}
+
+/// [`copy_new`] of a file that someone else may be writing to: the copy, which is this user's
+/// own and nobody else's to write, is read again and has to hold the bytes of `hash`. What
+/// was read of `from` when it was checked says nothing of what was copied from it later.
+fn copy_checked(from: &OpenFile, to: &Path, bytes: u64, hash: &str) -> Result<OpenFile> {
+    let copy = copy_new(from, to, bytes)?;
+    if copy.sha256().ok().as_deref() != Some(hash) {
+        let _ = std::fs::remove_file(to);
+        bail!("the AV1 file changed while it was being copied to {}, so the copy was thrown away and nothing was moved", crate::files::folder_of(to).display());
+    }
+    Ok(copy)
+}
+
+/// Moves the open file `file`, which was read and found to hold the AV1 file of `hash`, from
+/// `from` to a path nothing is at, where it is to stay as this user's video: by its name only
+/// if the file is this user's alone to write. A file of another user's stays theirs under any
+/// name, and one that others may write to may be open for writing in their hands: whoever put
+/// such a file, with the right bytes in it, at an output's name in a shared folder would own
+/// what then stands in the library, or go on writing to it. Of such a file a copy of this
+/// user's own is made and checked ([`copy_checked`]), and the file itself is removed from
+/// where it was. On a drive that keeps no owners a copy would be no more this user's than the
+/// file is, so there it is moved as any other, and only a copy to another drive is checked.
+fn move_to_keep(file: &OpenFile, from: &Path, to: &Path, bytes: u64, hash: &str) -> Result<Moved> {
+    match crate::files::whose_to_write(from, &file.file) {
+        crate::files::Whose::Mine => move_open(file, from, to, bytes),
+        crate::files::Whose::Untold(_) => {
+            if !file.is_at(from) {
+                bail!("{} was replaced by another file, so nothing was moved", from.display());
+            }
+            match land(from, to, file) {
+                Ok(()) => Ok(Moved::Renamed),
+                Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => move_by_copy(file, from, to, bytes, Some(hash)),
+                Err(e) => Err(e).with_context(|| format!("cannot move {} to {}", from.display(), to.display())),
+            }
+        }
+        crate::files::Whose::Others(_) => {
+            if !file.is_at(from) {
+                bail!("{} was replaced by another file, so nothing was moved", from.display());
+            }
+            move_by_copy(file, from, to, bytes, Some(hash))
+        }
     }
 }
 
@@ -1482,16 +1545,23 @@ fn apply_judging(report: &Path, allow_zfs: bool, judging: Judging, to_trash: ToT
     crate::signals::stop_point("replace:begun");
     let in_place = p.dest == p.output;
     let staged = staging_name(&p.dest);
+    // Whether the output is this user's alone to write: one that is not goes into the library
+    // as a copy of this user's own, read again once made (see `move_to_keep`).
+    let whose = if in_place { crate::files::Whose::Mine } else { crate::files::whose_to_write(&p.output, &output.file) };
+    let not_own = match &whose {
+        crate::files::Whose::Others(why) => Some(why.clone()),
+        _ => None,
+    };
     let stage = || {
         // The output itself is still where it was.
         clear_left_behind(&p.dest);
-        copy_new(&output, &staged, p.output_bytes)
+        if whose == crate::files::Whose::Mine { copy_new(&output, &staged, p.output_bytes) } else { copy_checked(&output, &staged, p.output_bytes, &output_sha256) }
     };
     // From here on an error that leaves nothing moved ends the line on record too: nothing is
     // under way any more, and an original moved by hand afterwards is not this run's doing.
     let nothing_moved = |e: anyhow::Error| nothing_under_way(&p.source, &p.output, e);
     let mut staged_first = None;
-    if !in_place && p.copy {
+    if !in_place && (p.copy || not_own.is_some()) {
         staged_first = Some(stage().map_err(nothing_moved)?);
         crate::signals::stop_point("replace:staged");
     }
@@ -1554,6 +1624,9 @@ fn apply_judging(report: &Path, allow_zfs: bool, judging: Judging, to_trash: ToT
 
     crate::signals::stop_point("replace:placed");
     let mut warnings = Vec::new();
+    if let Some(why) = not_own.filter(|_| !p.copy) {
+        warnings.push(format!("{} was not yours alone ({why}), so a copy of your own was made of it for the library, and it was removed", p.output.display()));
+    }
     // Through the open file: by name, this would reach whatever has been put there since.
     if copy.as_ref().unwrap_or(&output).file.set_permissions(source_meta.permissions()).is_err() {
         warnings.push("could not give the AV1 file the original's permissions".to_string());
@@ -6503,4 +6576,134 @@ mod tests {
         assert_eq!(files.len(), info.len(), "an info file with no file in the trash");
     }
 
+    /// What another user of a shared output folder without a sticky bit can do to an output on
+    /// record: put a file of their own with the same bytes under its name, and keep it open for
+    /// writing. A test has one user only, so the file is one everybody may write to (a file of
+    /// another user's is told from this user's in `files`). Returns that open file.
+    fn swapped_for_a_file_others_write(output: &Path) -> File {
+        let theirs = output.with_file_name(".theirs");
+        std::fs::write(&theirs, std::fs::read(output).unwrap()).unwrap();
+        std::fs::set_permissions(&theirs, std::os::unix::fs::PermissionsExt::from_mode(0o666)).unwrap();
+        let held = File::options().read(true).write(true).open(&theirs).unwrap();
+        std::fs::rename(&theirs, output).unwrap();
+        held
+    }
+
+    /// The record vouches for an output's bytes, not for whose file holds them. A file with the
+    /// right bytes that others may write to was moved into the library by its name, on the
+    /// command line and by the page alike: it stayed theirs to write (and, were it another
+    /// user's, theirs altogether) in a folder nobody else can reach. Now a copy of the user's own
+    /// goes there, and what is written to the other file afterwards changes nothing in it.
+    #[test]
+    fn an_output_that_is_not_the_users_alone_goes_into_the_library_as_a_copy_of_their_own() {
+        for page in [false, true] {
+            let f = Fix::new(&format!("not-own-{page}"));
+            let _record = record_in(&f);
+            let report = f.encode("a.mp4", "a.mkv", 1000, 400);
+            on_record(&report);
+            let mut held = swapped_for_a_file_others_write(&f.out("a.mkv"));
+            let theirs = held.metadata().unwrap().ino();
+            let originals = std::fs::symlink_metadata(f.lib("a.mp4")).unwrap().mode();
+            let done = match page {
+                // What the page's "Replace original" does.
+                #[cfg(feature = "ui")]
+                true => apply_if(&report, true, &|p, o| crate::ledger::current().check_ready(p, Some(o))),
+                _ => f.apply(&report),
+            };
+            let warnings = done.unwrap().warnings;
+            let in_library = std::fs::symlink_metadata(f.lib("a.mkv")).unwrap();
+            std::io::Write::write_all(&mut held, &[b'X'; 400]).unwrap();
+            let now = std::fs::read(f.lib("a.mkv")).unwrap();
+            let replaced = says_replaced(&report) && !f.out("a.mkv").exists() && !f.lib("a.mp4").exists();
+            let back = undo(&report, true).map(drop).map_err(|e| format!("{e:#}"));
+            let again = std::fs::symlink_metadata(f.out("a.mkv")).map(|m| m.ino()).ok();
+            crate::ledger::TEST_FOLDER.with(|d| *d.borrow_mut() = None);
+            assert!(in_library.ino() != theirs, "page {page}: the file others may write to took the original's place");
+            // Its own, with the original's permissions as any AV1 file put there has.
+            assert!(now == vec![b'o'; 400] && in_library.mode() == originals && originals & 0o002 == 0, "page {page}: {:o}", in_library.mode());
+            assert!(replaced && warnings.iter().any(|w| w.contains("not yours alone")), "page {page}: {warnings:?}");
+            // And it comes back as any other: the user's own file, in the output folder again.
+            assert!(back.is_ok() && again == Some(in_library.ino()) && f.lib("a.mp4").exists(), "page {page}: {back:?}");
+        }
+    }
+
+    /// A copy made of a file someone else may be writing to is read again: what was read of
+    /// the file when it was checked says nothing of what was copied from it later.
+    #[test]
+    fn a_copy_of_a_file_written_to_since_it_was_read_is_thrown_away() {
+        let f = Fix::new("copy-checked");
+        let (from, to) = (f.dir.join("from.mkv"), f.dir.join("to.mkv"));
+        std::fs::write(&from, vec![b'o'; 400]).unwrap();
+        let open = OpenFile::open(&from, 400).unwrap();
+        let hash = open.sha256().unwrap();
+        drop(copy_checked(&open, &to, 400, &hash).unwrap());
+        assert_eq!(std::fs::read(&to).unwrap(), vec![b'o'; 400]);
+        std::fs::remove_file(&to).unwrap();
+        // Written through another descriptor, as whoever may write to it can at any time.
+        std::io::Write::write_all(&mut File::options().write(true).open(&from).unwrap(), b"XXXX").unwrap();
+        let e = copy_checked(&open, &to, 400, &hash).err().unwrap();
+        assert!(format!("{e:#}").contains("changed while it was being copied"), "{e:#}");
+        assert!(!to.exists(), "the copy that does not hold the recorded bytes was kept");
+    }
+
+    /// The copy made of an output that is not the user's alone is on the original's own drive,
+    /// which a copy never was before: stopped at any step, the pair is done or taken back the
+    /// next time as one copied from another drive is.
+    #[test]
+    fn a_replacement_by_a_copy_of_an_output_not_the_users_alone_stopped_at_each_step_is_done_or_taken_back_the_next_time() {
+        for step in ["replace:staged", "trash:info", "replace:trashed", "replace:placed", "replace:removed", "replace:noted", "replace:report"] {
+            goes_on_after_with(step, false, &|name| {
+                let p = Pair::new(&format!("not-own-{name}"), false, "a.mkv")?;
+                std::fs::set_permissions(p.out.join("a.mkv"), std::os::unix::fs::PermissionsExt::from_mode(0o666)).unwrap();
+                Some(p)
+            });
+        }
+    }
+
+    /// An undo stopped with the AV1 file back in the output folder, its original then emptied
+    /// from the trash: putting it right takes the AV1 file into the library again, the one
+    /// video left. A file put at its name meanwhile that others may write to goes as a copy.
+    #[test]
+    fn an_emptied_undo_put_right_takes_an_av1_file_not_the_users_alone_back_as_a_copy() {
+        let p = Pair::new("emptied-not-own", false, "a.mkv").unwrap();
+        p.f.apply(&p.report).unwrap();
+        stopped_at("undo:moved", || drop(undo(&p.report, true)));
+        for e in ["files", "info"].iter().flat_map(|d| std::fs::read_dir(p.f.dir.join("Trash").join(d)).unwrap().flatten()) {
+            std::fs::remove_file(e.path()).unwrap();
+        }
+        let mut held = swapped_for_a_file_others_write(&p.out.join("a.mkv"));
+        let theirs = held.metadata().unwrap().ino();
+        let done = put_right_stopped(&p.report, true).map_err(|e| format!("{e:#}"));
+        let in_library = std::fs::symlink_metadata(p.f.lib("a.mkv")).map(|m| m.ino()).ok();
+        std::io::Write::write_all(&mut held, &[b'X'; 400]).unwrap();
+        let now = std::fs::read(p.f.lib("a.mkv")).unwrap_or_default();
+        let open = crate::ledger::load().under_way(&p.f.lib("a.mp4")).count();
+        crate::ledger::TEST_FOLDER.with(|d| *d.borrow_mut() = None);
+        assert!(done.is_ok() && in_library.is_some() && in_library != Some(theirs), "{done:?} {in_library:?}");
+        assert!(now == vec![b'o'; 400] && !p.out.join("a.mkv").exists() && open == 0, "{open}");
+    }
+
+    /// An undo that went through and is on record, whose report was not rewritten, in an output
+    /// folder on ZFS: setting the report right writes to that folder, which a run without
+    /// --allow-zfs did all the same, though the undo itself would not have.
+    #[test]
+    fn a_report_left_behind_by_an_undo_is_not_rewritten_on_zfs_without_allow_zfs() {
+        let p = Pair::new("zfs-stranded", false, "a.mkv").unwrap();
+        p.f.apply(&p.report).unwrap();
+        stopped_at("undo:noted", || drop(undo(&p.report, true)));
+        assert!(says_replaced(&p.report), "the report was rewritten before the stop");
+        let before = std::fs::read(&p.report).unwrap();
+        crate::fsguard::ZFS_IN_TESTS.with_borrow_mut(|z| z.push(p.out.clone()));
+        let folders = [p.out.clone(), p.f.dir.join("lib")];
+        let without = run_watched(&folders, true, true, false, false, false, false, &|| {}).map_err(|e| format!("{e:#}"));
+        let kept = std::fs::read(&p.report).unwrap() == before;
+        let refused = apply_with(&p.report, false, &|_, _| panic!("nothing goes to the trash")).map(drop).map_err(|e| format!("{e:#}"));
+        let with = run_watched(&folders, true, true, true, false, false, false, &|| {}).map_err(|e| format!("{e:#}"));
+        crate::fsguard::ZFS_IN_TESTS.with_borrow_mut(Vec::clear);
+        let set_right = !says_replaced(&p.report);
+        crate::ledger::TEST_FOLDER.with(|d| *d.borrow_mut() = None);
+        assert!(kept, "a report in a folder on ZFS was rewritten by a run without --allow-zfs: {without:?}");
+        assert!(refused.as_ref().is_err_and(|e| e.contains("--allow-zfs")), "{refused:?}");
+        assert!(set_right && with.is_ok(), "{with:?}");
+    }
 }

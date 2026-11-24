@@ -364,6 +364,49 @@ fn group_name(gid: u32) -> Option<String> {
     }
 }
 
+/// Whose the open plain file `file` is to write to, as far as the file itself says.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Whose {
+    /// This user's, with one name on the drive, and nobody else may write to it.
+    Mine,
+    /// It is on a drive that keeps no owners or modes, so nothing there can say: why, as told
+    /// to the person.
+    Untold(String),
+    /// Another user's, or one others may write to, or not a plain file with one name: why.
+    Others(String),
+}
+
+/// [`Whose`] of the plain file `file`, opened from `path`: the half of
+/// [`others_may_have_written`] that is about the file and not about its folder. A file that
+/// is another user's stays theirs under any name it is given, and one that others may write
+/// to can be open for writing in their hands; what is in such a file can change after it was
+/// read, wherever it has been moved to since.
+pub fn whose_to_write(path: &Path, file: &std::fs::File) -> Whose {
+    whose_to_write_of(file, my_user(), owners_kept_on(path, file)).0
+}
+
+fn whose_to_write_of(file: &std::fs::File, me: u32, owners: Owners) -> (Whose, Option<std::fs::Metadata>) {
+    if let Owners::NotKept(drive) = owners {
+        return (Whose::Untold(format!("it is on {drive}, which does not keep who owns a file or who may write to it, so nothing there can say whose the file is")), None);
+    }
+    let meta = match file.metadata() {
+        Ok(meta) => meta,
+        Err(e) => return (Whose::Others(format!("it cannot be looked at ({e})")), None),
+    };
+    let why = if !meta.is_file() {
+        format!("it is {}, not a plain file", kind_of(&meta))
+    } else if meta.uid() != me {
+        "it belongs to another user".into()
+    } else if meta.nlink() != 1 {
+        "it has other names on the drive too (hard links)".into()
+    } else if let Some(who) = who_else_may_write(file, meta.mode(), meta.gid()) {
+        format!("other users can write to it ({who})")
+    } else {
+        return (Whose::Mine, Some(meta));
+    };
+    (Whose::Others(why), None)
+}
+
 /// Why a user other than this one may have put the plain file `file`, opened from `path`,
 /// where it is or written what is in it, if one may: it belongs to another user, has other
 /// names, others may write to it, or others may rename things in its folder (which has no
@@ -383,25 +426,11 @@ pub fn others_may_have_written(path: &Path, file: &std::fs::File) -> Option<Stri
 
 fn others_may_have_written_of(path: &Path, file: &std::fs::File, me: u32, owners: Owners) -> Option<String> {
     use std::os::fd::AsRawFd;
-    if let Owners::NotKept(drive) = owners {
-        return Some(format!("it is on {drive}, which does not keep who owns a file or who may write to it, so nothing there can say whose the file is"));
-    }
-    let meta = match file.metadata() {
-        Ok(meta) => meta,
-        Err(e) => return Some(format!("it cannot be looked at ({e})")),
+    let meta = match whose_to_write_of(file, me, owners) {
+        (Whose::Mine, Some(meta)) => meta,
+        (Whose::Mine, None) => return Some("it cannot be looked at".into()),
+        (Whose::Untold(why) | Whose::Others(why), _) => return Some(why),
     };
-    if !meta.is_file() {
-        return Some(format!("it is {}, not a plain file", kind_of(&meta)));
-    }
-    if meta.uid() != me {
-        return Some("it belongs to another user".into());
-    }
-    if meta.nlink() != 1 {
-        return Some("it has other names on the drive too (hard links)".into());
-    }
-    if let Some(who) = who_else_may_write(file, meta.mode(), meta.gid()) {
-        return Some(format!("other users can write to it ({who})"));
-    }
     // The folder as it is reached now, links on the way followed (an output folder named by a
     // link in the home folder, say): it is that folder that is judged, and it has to hold this
     // very file under its name, its one name on the drive.
@@ -1274,6 +1303,26 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn a_file_is_this_users_alone_to_write_only_if_it_is_theirs_with_one_name_and_nobody_else_may_write() {
+        let dir = room("whose-file");
+        let path = dir.join("a.mkv");
+        std::fs::write(&path, b"av1").unwrap();
+        let set = |mode: u32| std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        set(0o644);
+        let whose = |me: u32, owners: Owners| whose_to_write_of(&std::fs::File::open(&path).unwrap(), me, owners).0;
+        assert_eq!(whose(my_user(), Owners::Kept), Whose::Mine);
+        assert_eq!(whose(my_user() + 1, Owners::Kept), Whose::Others("it belongs to another user".into()));
+        set(0o666);
+        assert_eq!(whose(my_user(), Owners::Kept), Whose::Others("other users can write to it (every user)".into()));
+        set(0o644);
+        // Nothing on a drive that keeps no owners says whose a file is, whatever it shows.
+        assert!(matches!(whose(my_user(), Owners::NotKept("a FAT drive")), Whose::Untold(why) if why.contains("a FAT drive")));
+        std::fs::hard_link(&path, dir.join("b.mkv")).unwrap();
+        assert!(matches!(whose(my_user(), Owners::Kept), Whose::Others(why) if why.contains("other names")));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -38,7 +38,12 @@ single output files.
   original, the record decides, whatever folders are named: all of the output is read and has
   to be the file av1opt made, and a report that names another output for an original on record
   is not followed (if both are encodes you made, keep the one on record and remove the other
-  output and its report). A report cannot
+  output and its report). The record vouches for what is in the output, not for whose file
+  holds it: an output that belongs to another user, or that others may write to (in a shared
+  output folder anyone may put a file of their own, with the same bytes, at its name), is not
+  moved into the library, where it would stay theirs to write. A copy of your own is made
+  of it there, read again and found to be the recorded file, the other file is removed from
+  the output folder, and the replacement says so. A report cannot
   get past the record by naming a file another way (through a link to its folder, or
   `/proc/self/root`): paths are compared with their folders resolved (the record's own too,
   as it is read: a folder moved since with a link left at its old name, or a line an earlier
@@ -153,7 +158,8 @@ single output files.
   the page, replacing and putting back wait, as "Put right" does, while the encode queue
   holds a file of a pair stopped half-way. Nothing is
   put right in a folder on ZFS without `--allow-zfs` (an undo finished so rewrites its report in
-  the output folder, which `--undo` does not write to there either; a replacement's report is
+  the output folder, which `--undo` does not write to there either, and so is the report of an
+  undo that went through with only its report left to rewrite; a replacement's report is
   rewritten wherever it is, as `replace --apply` does), a copy is removed only if the file it is
   a copy of is still there and is another file (not the same file reached by a second path),
   and a pair that could not be put right makes the run end in failure. Records written by an

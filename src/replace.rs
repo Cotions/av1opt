@@ -1564,12 +1564,18 @@ fn apply_judging(report: &Path, allow_zfs: bool, judging: Judging, to_trash: ToT
     // Beside its original the output stays the file it is, so one that is not this user's alone
     // would take the original's place as it is.
     if in_place && let Some(why) = &not_own {
-        return Err(nothing_under_way(&p.source, &p.output, anyhow!("{} is not yours alone ({why}), so it does not take its original's place and nothing was changed; a copy of your own of it, made under its name, can", p.output.display())));
+        return Err(nothing_under_way(&p.source, &p.output, anyhow!("{} is not yours alone: {why}. Made beside its original, it would take the original's place as it is, so nothing was changed; a copy of your own of it, put under its name, can take that place", p.output.display())));
     }
     let stage = || {
         // The output itself is still where it was.
         clear_left_behind(&p.dest);
-        if whose == crate::files::Whose::Mine { copy_new(&output, &staged, p.output_bytes) } else { copy_checked(&output, &staged, p.output_bytes, &output_sha256) }
+        let copy = if whose == crate::files::Whose::Mine { copy_new(&output, &staged, p.output_bytes) } else { copy_checked(&output, &staged, p.output_bytes, &output_sha256) }?;
+        // The original's permissions before the copy has a name: a run stopped once it is in
+        // the library, whose original is then emptied from the trash, is put right as gone
+        // through, and nothing would give them to it then. Given again (and said, if that
+        // fails) once it is in place.
+        let _ = copy.file.set_permissions(source_meta.permissions());
+        Ok(copy)
     };
     // From here on an error that leaves nothing moved ends the line on record too: nothing is
     // under way any more, and an original moved by hand afterwards is not this run's doing.
@@ -6754,6 +6760,10 @@ mod tests {
             eprintln!("no default access lists here (setfacl), so this was not tried");
             return;
         }
+        // As it is made and read again: this user's alone.
+        let trial = f.dir.join("lib").join(format!("{STAGING_START}trial"));
+        let made = copy_new(&OpenFile::open(&f.out("a.mkv"), 400).unwrap(), &trial, 400).map(|c| c.file.metadata().unwrap().mode() & 0o777);
+        std::fs::remove_file(&trial).unwrap();
         let made_as = std::cell::Cell::new(None);
         let to_trash = |path: &Path, before: trash::BeforeMove| {
             for e in std::fs::read_dir(f.dir.join("lib")).unwrap().flatten() {
@@ -6768,7 +6778,9 @@ mod tests {
         let original = std::fs::symlink_metadata(f.dir.join("Trash/files/a.mp4")).map(|m| m.mode() & 0o777).ok();
         crate::ledger::TEST_FOLDER.with(|d| *d.borrow_mut() = None);
         assert!(done.is_ok(), "{done:?}");
-        assert_eq!(made_as.get(), Some(0o600), "the hidden copy was made open to others");
+        assert_eq!(made.ok(), Some(0o600), "the hidden copy was made open to others");
+        // Once read again, before it has a name, it has the original's permissions and no more.
+        assert!(made_as.get().is_some() && made_as.get() == original, "{:?} {original:?}", made_as.get());
         assert!(mode.is_some() && mode == original, "{mode:?} {original:?}");
     }
 
@@ -6786,5 +6798,31 @@ mod tests {
         let _ = std::fs::remove_dir_all(&p.out);
         assert!(undone.is_ok(), "{undone:?}");
         assert_eq!((in_library, back), (0o640, Some(0o640)));
+    }
+
+    /// A replacement by a copy stopped once the copy is in the library, whose original is then
+    /// emptied from the trash: put right goes through, and the AV1 file has the original's
+    /// permissions, not the private ones its copy was made with.
+    #[test]
+    fn a_copy_left_in_the_library_by_a_stopped_replacement_has_the_originals_permissions() {
+        for (name, far) in [("placed-not-own", false), ("placed-far", true)] {
+            let Some(p) = Pair::new(name, far, "a.mkv") else { continue };
+            if !far {
+                std::fs::set_permissions(p.out.join("a.mkv"), std::fs::Permissions::from_mode(0o666)).unwrap();
+            }
+            std::fs::set_permissions(p.f.lib("a.mp4"), std::fs::Permissions::from_mode(0o644)).unwrap();
+            stopped_at("replace:placed", || drop(p.f.apply(&p.report)));
+            for e in ["files", "info"].iter().flat_map(|d| std::fs::read_dir(p.f.dir.join("Trash").join(d)).unwrap().flatten()) {
+                std::fs::remove_file(e.path()).unwrap();
+            }
+            let done = put_right_stopped(&p.report, true).map(drop).map_err(|e| format!("{e:#}"));
+            let mode = std::fs::symlink_metadata(p.f.lib("a.mkv")).map(|m| m.mode() & 0o7777).ok();
+            crate::ledger::TEST_FOLDER.with(|d| *d.borrow_mut() = None);
+            if far {
+                let _ = std::fs::remove_dir_all(&p.out);
+            }
+            assert!(done.is_ok(), "{name}: {done:?}");
+            assert_eq!(mode, Some(0o644), "{name}");
+        }
     }
 }

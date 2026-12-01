@@ -13,7 +13,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 use std::fs::File;
 use std::io::{Seek, SeekFrom};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1239,7 +1239,10 @@ fn land_watched(from: &Path, to: &Path, file: &OpenFile, after_rename: &dyn Fn()
 }
 
 /// Copies the open file `from` to `to` (which must not exist), flushed to disk and with the same
-/// date. Returns the copy, open.
+/// date. Returns the copy, open, and this user's alone to read and write whatever the folder's
+/// umask or default access list would give a new file: whoever else could open it while it is
+/// being made or read again would hold it open for writing once it has a name. The caller gives
+/// it the permissions it is to have.
 fn copy_new(from: &OpenFile, to: &Path, bytes: u64) -> Result<OpenFile> {
     let dir = to.parent().unwrap_or(Path::new("/"));
     if let Some(free) = free_space(dir)
@@ -1250,7 +1253,7 @@ fn copy_new(from: &OpenFile, to: &Path, bytes: u64) -> Result<OpenFile> {
     let run = || -> Result<OpenFile> {
         let mut src = from.file.try_clone()?;
         src.seek(SeekFrom::Start(0))?;
-        let mut dst = File::options().read(true).write(true).create_new(true).open(to)?;
+        let mut dst = File::options().read(true).write(true).create_new(true).mode(0o600).open(to)?;
         let n = std::io::copy(&mut src, &mut dst)?;
         if n != bytes {
             bail!("copied {n} bytes of {bytes}");
@@ -1294,6 +1297,12 @@ fn move_by_copy(file: &OpenFile, from: &Path, to: &Path, bytes: u64, hash: Optio
         Some(hash) => copy_checked(file, &part, bytes, hash)?,
         None => copy_new(file, &part, bytes)?,
     };
+    // The permissions a rename would have kept, less others' leave to write to a copy made
+    // because the file was not this user's alone.
+    let keep = if hash.is_some() { 0o755 } else { 0o777 };
+    if let Ok(m) = file.file.metadata() {
+        let _ = copy.file.set_permissions(std::fs::Permissions::from_mode(m.mode() & keep));
+    }
     land(&part, to, &copy).inspect_err(|_| drop(std::fs::remove_file(&part))).with_context(|| format!("cannot name the copy {}", to.display()))?;
     // The copy's name on the drive before the only other name goes.
     sync_dir(crate::files::folder_of(to));
@@ -1547,11 +1556,16 @@ fn apply_judging(report: &Path, allow_zfs: bool, judging: Judging, to_trash: ToT
     let staged = staging_name(&p.dest);
     // Whether the output is this user's alone to write: one that is not goes into the library
     // as a copy of this user's own, read again once made (see `move_to_keep`).
-    let whose = if in_place { crate::files::Whose::Mine } else { crate::files::whose_to_write(&p.output, &output.file) };
+    let whose = crate::files::whose_to_write(&p.output, &output.file);
     let not_own = match &whose {
         crate::files::Whose::Others(why) => Some(why.clone()),
         _ => None,
     };
+    // Beside its original the output stays the file it is, so one that is not this user's alone
+    // would take the original's place as it is.
+    if in_place && let Some(why) = &not_own {
+        return Err(nothing_under_way(&p.source, &p.output, anyhow!("{} is not yours alone ({why}), so it does not take its original's place and nothing was changed; a copy of your own of it, made under its name, can", p.output.display())));
+    }
     let stage = || {
         // The output itself is still where it was.
         clear_left_behind(&p.dest);
@@ -6705,5 +6719,72 @@ mod tests {
         assert!(kept, "a report in a folder on ZFS was rewritten by a run without --allow-zfs: {without:?}");
         assert!(refused.as_ref().is_err_and(|e| e.contains("--allow-zfs")), "{refused:?}");
         assert!(set_right && with.is_ok(), "{with:?}");
+    }
+
+    /// An output made beside its original, in the library, that others may write to: taking
+    /// its original's place there would leave it as it is, theirs to write, once the trash is
+    /// emptied the only copy. It is refused before anything moves, and nothing stays under way.
+    #[test]
+    fn an_output_made_beside_its_original_that_is_not_the_users_alone_does_not_take_its_place() {
+        let p = Pair::beside("beside-not-own");
+        let held = swapped_for_a_file_others_write(&p.f.lib("a.mkv"));
+        let done = p.f.apply(&p.report).map(drop).map_err(|e| format!("{e:#}"));
+        let open = crate::ledger::load().under_way(&p.f.lib("a.mp4")).count();
+        crate::ledger::TEST_FOLDER.with(|d| *d.borrow_mut() = None);
+        drop(held);
+        assert!(done.as_ref().is_err_and(|e| e.contains("not yours alone")), "{done:?}");
+        assert!(p.f.lib("a.mp4").exists() && p.in_trash().is_empty() && open == 0, "{open}");
+        assert!(!says_replaced(&p.report), "the report says replaced");
+    }
+
+    /// The hidden copy for the library is made this user's alone, whatever the folder gives a new
+    /// file: one that others could open while it is made and read again would be theirs to write
+    /// to once named. A default access list on the library folder stands for a folder (or umask)
+    /// that lets others write to new files.
+    #[test]
+    fn a_copy_for_the_library_is_nobody_elses_to_open_while_it_is_made() {
+        let f = Fix::new("copy-private");
+        let _record = record_in(&f);
+        let report = f.encode("a.mp4", "a.mkv", 1000, 400);
+        on_record(&report);
+        std::fs::set_permissions(f.out("a.mkv"), std::fs::Permissions::from_mode(0o666)).unwrap();
+        let acl = std::process::Command::new("setfacl").args(["-d", "-m", "o::rw"]).arg(f.dir.join("lib")).status();
+        if !acl.is_ok_and(|s| s.success()) {
+            crate::ledger::TEST_FOLDER.with(|d| *d.borrow_mut() = None);
+            eprintln!("no default access lists here (setfacl), so this was not tried");
+            return;
+        }
+        let made_as = std::cell::Cell::new(None);
+        let to_trash = |path: &Path, before: trash::BeforeMove| {
+            for e in std::fs::read_dir(f.dir.join("lib")).unwrap().flatten() {
+                if e.file_name().to_string_lossy().starts_with(STAGING_START) {
+                    made_as.set(Some(e.metadata().unwrap().mode() & 0o777));
+                }
+            }
+            trash::trash_noting(path, before)
+        };
+        let done = apply_with(&report, true, &to_trash).map(drop).map_err(|e| format!("{e:#}"));
+        let mode = std::fs::symlink_metadata(f.lib("a.mkv")).map(|m| m.mode() & 0o777).ok();
+        let original = std::fs::symlink_metadata(f.dir.join("Trash/files/a.mp4")).map(|m| m.mode() & 0o777).ok();
+        crate::ledger::TEST_FOLDER.with(|d| *d.borrow_mut() = None);
+        assert!(done.is_ok(), "{done:?}");
+        assert_eq!(made_as.get(), Some(0o600), "the hidden copy was made open to others");
+        assert!(mode.is_some() && mode == original, "{mode:?} {original:?}");
+    }
+
+    /// An AV1 file that goes back to an output folder on another drive is a copy, and it comes
+    /// out with the permissions it had in the library, as a rename would have left them.
+    #[test]
+    fn an_undo_to_another_drive_leaves_the_av1_file_with_its_permissions() {
+        let Some(p) = Pair::new("undo-mode", true, "a.mkv") else { return };
+        std::fs::set_permissions(p.f.lib("a.mp4"), std::fs::Permissions::from_mode(0o640)).unwrap();
+        p.f.apply(&p.report).unwrap();
+        let in_library = std::fs::symlink_metadata(p.f.lib("a.mkv")).unwrap().mode() & 0o777;
+        let undone = undo(&p.report, true).map(drop).map_err(|e| format!("{e:#}"));
+        let back = std::fs::symlink_metadata(p.out.join("a.mkv")).map(|m| m.mode() & 0o777).ok();
+        crate::ledger::TEST_FOLDER.with(|d| *d.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&p.out);
+        assert!(undone.is_ok(), "{undone:?}");
+        assert_eq!((in_library, back), (0o640, Some(0o640)));
     }
 }

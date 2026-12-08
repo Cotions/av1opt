@@ -787,6 +787,25 @@ checks["compare: Put right says what the server did"] = async () => {
   page.run("leave()");
 };
 
+// A libaom encode's preset is libaom's cpu-used, which the page once showed as "preset 4", an
+// SVT-AV1 preset it was not.
+checks["compare: a libaom encode is shown as libaom's cpu-used, not as an SVT-AV1 preset"] = async () => {
+  const page = openPage(() => ({}));
+  await settled();
+  const shown = (extra) => {
+    page.context.__root = page.document.createElement("div");
+    page.context.__report = { output_path: "/o.mp4", input_path: "/i.mp4", report_path: "/o.av1opt.json", output_info: { fps: 25, duration_s: 10 }, input_info: { fps: 25, duration_s: 10 }, target_vmaf: 93, verify_vmaf: [94], replace: { state: "not_recorded", why: "not on record" }, ...extra };
+    page.run("var leave = comparePlayer(__root, __report)");
+    const text = page.context.__root.textContent;
+    page.run("leave()");
+    return text;
+  };
+  const aom = shown({ encoder: "aom", preset: 4, svt_params: "encoder=libaom-av1:cpu-used=4" });
+  assert(aom.includes("libaom cpu-used 4") && !aom.includes("preset 4"), aom.slice(0, 400));
+  const svt = shown({ preset: 6, svt_params: "tune=0" });
+  assert(svt.includes("SVT-AV1 preset 6 · tune=0") && !svt.includes("libaom"), svt.slice(0, 400));
+};
+
 // Seen with two tabs open on one stopped pair: the second tab's Put right was refused and kept
 // offering the button. A refusal often means the files changed since the view was drawn.
 checks["compare: a refused Put right draws the view again from what the server now says"] = async () => {

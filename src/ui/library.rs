@@ -577,6 +577,8 @@ pub fn history(app: &App) -> Value {
                 "video_secs": r["video_secs"],
                 // What of a one-pass encode was encoded again after the whole-video check.
                 "stretches": r["whole"]["stretches"].as_array().map(|list| list.iter().map(|x| json!({ "crf": x["crf"], "secs": x["secs"] })).collect::<Vec<_>>()),
+                // Absent for SVT-AV1; with "aom", `preset` is libaom's cpu-used.
+                "encoder": r["encoder"].as_str().unwrap_or("svt"),
                 "preset": r["preset"],
                 "target_vmaf": r["target_vmaf"],
                 "mean_vmaf": r["mean_vmaf"],

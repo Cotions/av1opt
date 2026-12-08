@@ -3719,7 +3719,7 @@ fn sections_that_leave_too_little_of_the_video_are_refused_when_queued() {
 }
 
 /// History tells what of a one-CRF encode the whole-video check had encoded again, and an
-/// older report, which says none of it, still reads.
+/// older report, which says none of it, still reads. It tells a libaom encode from SVT-AV1's.
 #[test]
 fn history_says_what_the_whole_video_check_encoded_again() {
     let s = Server::start("history-again", |d| {
@@ -3731,6 +3731,7 @@ fn history_says_what_the_whole_video_check_encoded_again() {
         report("old", json!({}));
         report("repaired", json!({ "video_secs": 20.0, "whole": { "stretches": [{ "start_secs": 0.0, "secs": 20.0, "frames": 500, "crf": 38.25, "vmaf_before": 87.0, "vmaf": 93.1, "bytes_before": 1, "bytes": 2 }] } }));
         report("second", json!({ "crf": 41.0, "first_crf": 45.25, "video_secs": 20.0 }));
+        report("libaom", json!({ "encoder": "aom", "preset": 4 }));
     });
     add_history_folder(&s, "out");
     let rows = s.get("/api/history").json()["reports"].as_array().unwrap().clone();
@@ -3741,6 +3742,10 @@ fn history_says_what_the_whole_video_check_encoded_again() {
     assert_eq!((&repaired["stretches"], &repaired["video_secs"]), (&json!([{ "crf": 38.25, "secs": 20.0 }]), &json!(20.0)), "{repaired}");
     let second = row("second");
     assert_eq!((&second["crf"], &second["first_crf"]), (&json!(41.0), &json!(45.25)), "{second}");
+    // A libaom encode's preset is its cpu-used, which the row says; a report without an
+    // encoder was SVT-AV1's.
+    let libaom = row("libaom");
+    assert_eq!((&libaom["encoder"], &libaom["preset"], &old["encoder"]), (&json!("aom"), &json!(4), &json!("svt")), "{libaom}");
 }
 
 /// The page's undo moves nothing the encode queue is waiting on, as its replace and its

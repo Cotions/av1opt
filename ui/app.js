@@ -1846,6 +1846,12 @@ function renderDups(out, run, reload, shownPart) {
 // ----- benchmark -----
 
 const CLASS_LABEL = { sd: "720p and below", hd: "1080p", uhd: "above 1080p" };
+// What a report was encoded with. A libaom report's preset is libaom's cpu-used (its speed,
+// 0 slowest to 8), not an SVT-AV1 preset, and its parameters are not SVT-AV1's.
+function encoderText(r) {
+  if (r.encoder === "aom") return `libaom cpu-used ${r.preset}`;
+  return `SVT-AV1 preset ${r.preset}${r.svt_params ? " · " + r.svt_params : ""}`;
+}
 function configLabel(c) { return c ? `preset ${c.preset} · ${c.params || "SVT-AV1 defaults"}` : "–"; }
 views.bench = (root) => {
   const st = (STATE && STATE.settings) || {};
@@ -3506,7 +3512,7 @@ function comparePlayer(root, r) {
         kv("Saved", h("span", { class: savedClass(r.savings) }, savedPct(r.savings, 1))),
         kv("Mode", r.mode === "scenes" ? `per-scene CRF, ${chunks.length} chunks` : oneCrf.mode),
         kv("CRF", r.mode === "scenes" && chunks.length ? `${Math.min(...chunks.map((c) => c.crf))}–${Math.max(...chunks.map((c) => c.crf))} (start ${r.crf})` : oneCrf.crf),
-        kv("Encoder", `preset ${r.preset}${r.svt_params ? " · " + r.svt_params : ""}`),
+        kv("Encoder", encoderText(r)),
         kv("Target", `VMAF ${target} (${r.vmaf_model})`),
         r.mean_vmaf != null ? kv("Mean VMAF", num(r.mean_vmaf)) : null,
         r.whole ? kv("Lowest 5 s", `VMAF ${num(r.whole.lowest_vmaf)}${r.whole.stretches.length ? ` (${num(r.whole.lowest_before)} before the repair)` : ""}`) : null,

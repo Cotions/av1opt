@@ -2117,6 +2117,116 @@ mod tests {
         assert_eq!(asked, 0);
     }
 
+    #[test]
+    fn libaoms_tries_and_second_encodes_keep_to_whole_numbers() {
+        let lo = lowest_try(38.0, 20);
+        for goal in [Goal::holding(89.0), Goal::mean(93.0), Goal { wrecked: true, ..Goal::holding(89.0) }] {
+            let goal = goal.on_grid(1.0);
+            assert_eq!((goal.step, goal.least_step), (1.0, 1.0));
+            for crf in 25..=45 {
+                for score in (0..60).map(|i| 80.0 + i as f64 * 0.37) {
+                    let crf = crf as f64;
+                    // Alone, and after a try four CRFs above that fell short, or two below
+                    // that went over.
+                    for known in [vec![(crf, score)], vec![(crf + 4.0, goal.aim - 1.3), (crf, score)], vec![(crf + 2.0, goal.aim - 0.4), (crf, score)]] {
+                        if let (Some(next), _) = next_try(&known, goal, lo) {
+                            assert_eq!(next.fract(), 0.0, "{known:?}: {next}");
+                            assert!(!known.iter().any(|k| k.0 == next), "{known:?}: {next} again");
+                        }
+                    }
+                }
+            }
+        }
+        // A try that lands on a half step for SVT-AV1 lands on the whole one below for libaom.
+        assert_eq!(next_try(&[(36.0, 88.6), (35.0, 89.2)], Goal::mean(89.4), lo).0, Some(34.5));
+        assert_eq!(next_try(&[(36.0, 88.6), (35.0, 89.2)], Goal::mean(89.4).on_grid(1.0), lo).0, Some(34.0));
+        // Over by too little to go up half a step on a grid of whole ones.
+        let mean = Goal::mean(93.0).on_grid(1.0);
+        assert_eq!(next_try(&[(31.0, 91.0), (30.0, 95.0)], mean, lo).0, None);
+        assert_eq!(next_try(&[(32.0, 91.0), (30.0, 95.0)], mean, lo).0, Some(31.0));
+        // A second encode of the whole video: the nearest whole CRF, and none where that is the
+        // CRF it has.
+        let rules = MeanRules { target: 93.0, slope: 0.5, crf: 38.0, min_crf: 20.0, max_crf: 55.0, may_encode_again: true, encoder: search::Encoder::Aom };
+        assert_eq!(encode_again_at(&plan(92.8, 100.0, Some((93.0, false))), &rules), None);
+        assert_eq!(encode_again_at(&plan(92.7, 100.0, Some((93.0, false))), &rules), Some(37.0));
+        assert_eq!(encode_again_at(&plan(94.8, 100.0, None), &rules), Some(42.0));
+    }
+
+    /// libaom with av1opt's settings makes groups of pictures a stretch encoded again can take
+    /// the place of: closed, of the key frame gap whatever the picture does, each starting with
+    /// the same sequence header. Measured as a repair does it: a generated clip with a scene
+    /// cut inside its second group is encoded whole, the frames of that group are encoded again
+    /// at a lower CRF and spliced in, and the result is decoded by dav1d and by libaom.
+    #[test]
+    fn libaom_gops_are_closed_and_put_in_place_of_others_decode_as_one_stream() {
+        let test = "libaom_gops_are_closed_and_put_in_place_of_others_decode_as_one_stream";
+        let Some(tools) = crate::tools::real_tools(test) else { return };
+        if !crate::tools::has_encoder(&tools.ffmpeg, "libaom-av1") {
+            return crate::tools::skipped(test, "the ffmpeg has no libaom-av1");
+        }
+        let dir = std::env::temp_dir().join(format!("av1opt-aom-splice-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let at = |name: &str| path_arg(&dir.join(name));
+        let run = |args: &[&str]| tools.run(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>()).unwrap();
+        // 72 frames at 24 a second: still pictures, then from frame 36 on another scene.
+        run(&[
+            "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=192x128:r=24:d=1.5", "-f", "lavfi", "-i", "mandelbrot=s=192x128:r=24",
+            "-filter_complex", "[1]trim=end_frame=36,setpts=PTS-STARTPTS[b];[0][b]concat=n=2:v=1:a=0", "-c:v", "ffv1", &at("src.mkv"),
+        ]);
+        let enc = EncodeSettings { keyint_frames: Some(24), size: (192, 128), rate: 24.0, ..EncodeSettings::svt(8, "").with_aom() };
+        let encode = |input: &str, crf: f64, out: &str| {
+            let mut args: Vec<String> = ["-y", "-v", "error", "-i", input].map(String::from).to_vec();
+            args.extend(enc.video_args(crf));
+            args.extend(["-f".into(), "ivf".into(), at(out)]);
+            tools.run(&args).unwrap();
+        };
+        encode(&at("src.mkv"), 44.0, "whole.ivf");
+        let (head, index) = ivf_index(&dir.join("whole.ivf")).unwrap();
+        assert_eq!(index.len(), 72);
+        let file = std::fs::File::open(dir.join("whole.ivf")).unwrap();
+        let headers: Vec<(usize, Vec<u8>)> = index
+            .iter()
+            .enumerate()
+            .filter_map(|(i, f)| {
+                let mut buf = vec![0; f.size as usize];
+                std::os::unix::fs::FileExt::read_exact_at(&file, &mut buf, f.offset).unwrap();
+                sequence_header::first_in(&buf).map(|h| (i, h.to_vec()))
+            })
+            .collect();
+        // A header at each group and nowhere else: none at the scene cut, one at frame 0, 24, 48.
+        assert_eq!(headers.iter().map(|h| h.0).collect::<Vec<_>>(), [0, 24, 48]);
+        assert!(headers.iter().all(|h| h.1 == headers[0].1));
+        // The second group encoded again at a lower CRF.
+        run(&["-y", "-v", "error", "-i", &at("src.mkv"), "-vf", "trim=start_frame=24:end_frame=48,setpts=PTS-STARTPTS", "-c:v", "ffv1", &at("piece.mkv")]);
+        encode(&at("piece.mkv"), 30.0, "piece.ivf");
+        let fx = [fixed(Run { start: 24, end: 48 }, dir.join("piece.ivf"))];
+        assert_eq!(splice(&dir.join("whole.ivf"), &head, &index, &fx, &dir.join("out.ivf")).unwrap(), []);
+        // (pts, md5) of each frame `decoder` makes of `file`, which must say nothing while it does.
+        let frames = |decoder: &str, file: &str| -> Vec<(String, String)> {
+            let said = run(&["-y", "-v", "warning", "-c:v", decoder, "-i", &at(file), "-f", "framemd5", &at("frames.md5")]);
+            assert_eq!(said.trim(), "", "{decoder} on {file}");
+            let text = std::fs::read_to_string(dir.join("frames.md5")).unwrap();
+            text.lines()
+                .filter(|l| !l.starts_with('#'))
+                .map(|l| {
+                    let f: Vec<&str> = l.split(',').map(str::trim).collect();
+                    (f[1].to_string(), f[5].to_string())
+                })
+                .collect()
+        };
+        for decoder in ["libdav1d", "libaom-av1"] {
+            let (whole, piece, out) = (frames(decoder, "whole.ivf"), frames(decoder, "piece.ivf"), frames(decoder, "out.ivf"));
+            assert_eq!((whole.len(), piece.len(), out.len()), (72, 24, 72), "{decoder}");
+            for (i, (pts, md5)) in out.iter().enumerate() {
+                assert_eq!(*pts, whole[i].0, "{decoder}: frame {i} keeps its time");
+                let want = if (24..48).contains(&i) { &piece[i - 24].1 } else { &whole[i].1 };
+                assert_eq!(md5, want, "{decoder}: frame {i}");
+            }
+            assert_ne!(out[30].1, whole[30].1, "{decoder}: the piece is another encode");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     fn plan(mean: f64, secs: f64, top_up: Option<(f64, bool)>) -> MeanPlan {
         let lifts = |(level, reaches)| Lifts { level, runs: Vec::new(), secs: 30.0, reaches };
         MeanPlan { mean, secs, top_up: top_up.map(lifts), length: 1000.0 }

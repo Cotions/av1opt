@@ -372,9 +372,9 @@ estimates, the page and `bench` know SVT-AV1 only.
 libaom gets `cpu-used` 4, row threads, tiles by size (2x1 at 1080p, 4x2 at 4K), 10-bit, a
 look-ahead of 48 frames, and closed groups of pictures of av1opt's key frame gap: `-g` and
 `-keyint_min` both at ten seconds of frames, which leaves no key frames at scene cuts (ffmpeg
-gives libaom a smallest gap only when the two are equal), and `enable-fwd-kf=0`. Every key
-frame then starts with its own sequence header, so a stretch encoded again can be put in place
-of the one it repairs. Its CRF takes whole numbers (0-63) where SVT-AV1's takes quarter steps,
+gives libaom a smallest gap only when the two are equal), and no forward key frames (libaom's
+own default). Every key frame then starts with its own sequence header, so a stretch encoded
+again can be put in place of the one it repairs. Its CRF takes whole numbers (0-63) where SVT-AV1's takes quarter steps,
 and the search and the repairs keep to them.
 
 Its trials are kept apart from SVT-AV1's (the settings that key them name the encoder), its

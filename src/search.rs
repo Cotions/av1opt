@@ -189,7 +189,7 @@ impl EncodeSettings {
     pub fn full_params(&self) -> String {
         if self.encoder == Encoder::Aom {
             let (columns, rows) = aom_tiles(self.size.0, self.size.1);
-            return format!("encoder=libaom-av1:cpu-used={}:row-mt=1:tiles={columns}x{rows}:lag-in-frames={AOM_LAG}:keyint={}:enable-fwd-kf=0", self.preset, self.aom_keyint());
+            return format!("encoder=libaom-av1:cpu-used={}:row-mt=1:tiles={columns}x{rows}:lag-in-frames={AOM_LAG}:keyint={}", self.preset, self.aom_keyint());
         }
         let sets = |key: &str| self.params.split(':').any(|p| p.split_once('=').is_some_and(|(k, _)| k.trim() == key));
         let own = (!self.params.is_empty()).then(|| self.params.clone());
@@ -224,9 +224,10 @@ impl EncodeSettings {
     /// three scenes, 192 frames with a cut at frame 60, key frames came at 0, 48, 96 and 144,
     /// each a shown KEY_FRAME (no intra-only frame, no hidden key frame shown later) behind a
     /// sequence header of its own, the same bytes each time. With `-g 48` alone they came at
-    /// 0, 48, 60, 108 and 156. Forward key frames (`enable-fwd-kf`, a key frame coded ahead of
-    /// the frames before it, which those then refer to) are libaom's own default off, and
-    /// held off here. The test of the join is `repair`'s
+    /// 0, 48, 60, 108 and 156. Forward key frames (a key frame coded ahead of the frames before
+    /// it, which those then refer to, and shown after them) are off by libaom's own default,
+    /// which ffmpeg leaves alone; it is no setting `-aom-params` reaches ("Cannot find aom
+    /// option enable-fwd-kf"). The test of the join is `repair`'s
     /// `libaom_gops_are_closed_and_put_in_place_of_others_decode_as_one_stream`.
     fn aom_args(&self, crf: f64) -> Vec<String> {
         let (columns, rows) = aom_tiles(self.size.0, self.size.1);
@@ -234,7 +235,7 @@ impl EncodeSettings {
         [
             "-c:v:0", "libaom-av1", "-cpu-used:v:0", &self.preset.to_string(), "-row-mt:v:0", "1",
             "-tiles:v:0", &format!("{columns}x{rows}"), "-lag-in-frames:v:0", &AOM_LAG.to_string(),
-            "-g:v:0", &keyint, "-keyint_min:v:0", &keyint, "-aom-params:v:0", "enable-fwd-kf=0",
+            "-g:v:0", &keyint, "-keyint_min:v:0", &keyint,
             "-pix_fmt:v:0", self.pix_fmt_out, "-crf:v:0", &(crf.floor().max(0.0) as u32).to_string(), "-b:v:0", "0",
         ]
         .map(String::from)
@@ -2356,12 +2357,12 @@ mod tests {
         assert_eq!(
             args(&hd, 35.75),
             "-c:v:0 libaom-av1 -cpu-used:v:0 4 -row-mt:v:0 1 -tiles:v:0 2x1 -lag-in-frames:v:0 48 -g:v:0 240 -keyint_min:v:0 240 \
-             -aom-params:v:0 enable-fwd-kf=0 -pix_fmt:v:0 yuv420p10le -crf:v:0 35 -b:v:0 0"
+             -pix_fmt:v:0 yuv420p10le -crf:v:0 35 -b:v:0 0"
                 .split_whitespace()
                 .collect::<Vec<_>>()
                 .join(" ")
         );
-        assert_eq!(hd.full_params(), "encoder=libaom-av1:cpu-used=4:row-mt=1:tiles=2x1:lag-in-frames=48:keyint=240:enable-fwd-kf=0");
+        assert_eq!(hd.full_params(), "encoder=libaom-av1:cpu-used=4:row-mt=1:tiles=2x1:lag-in-frames=48:keyint=240");
         // SVT-AV1's parameters and preset are left behind, and the two never share a key.
         let svt = EncodeSettings::for_source(&info(1920, 1080, 24.0), 5, DEFAULT_PARAMS);
         assert!(!args(&hd, 35.0).contains("tune") && args(&svt, 35.0).contains("libsvtav1"));

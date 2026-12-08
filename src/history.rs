@@ -11,6 +11,12 @@ use std::path::{Path, PathBuf};
 /// before versioning have no `format` and count as 1.
 pub const FORMAT: u32 = 1;
 
+/// Version written on a line of an encoder other than SVT-AV1. Readers older than the
+/// `encoder` field know nothing of it and keep every line up to [`FORMAT`], so they would take
+/// such a line for an SVT-AV1 encode at its preset; a version above theirs makes them leave
+/// it out. Today's reader leaves it out for its `encoder` as well.
+const OTHER_ENCODER_FORMAT: u32 = FORMAT + 1;
+
 fn format_one() -> u32 {
     1
 }
@@ -106,12 +112,18 @@ fn path() -> Option<PathBuf> {
 }
 
 pub fn append(r: &Record) -> Result<()> {
+    let r = &line_to_write(r);
     let p = path().context("no HOME for the encode history")?;
     if let Some(dir) = p.parent() {
         // A file named by the user may be anywhere; the usual place is av1opt's own.
         if std::env::var_os("AV1OPT_HISTORY").is_some() { std::fs::create_dir_all(dir)? } else { crate::files::private_folder(dir)? }
     }
     Ok(crate::files::append_line(&p, &serde_json::to_string(r)?, true)?)
+}
+
+/// The record as written: another encoder's under [`OTHER_ENCODER_FORMAT`].
+fn line_to_write(r: &Record) -> Record {
+    Record { format: if r.encoder.is_some() { OTHER_ENCODER_FORMAT } else { r.format }, ..r.clone() }
 }
 
 /// All readable records; a missing or partly corrupt file just yields fewer.
@@ -165,6 +177,22 @@ mod tests {
         assert!(file.contains("\"encoder\":\"aom\"") && file.matches("encoder").count() == 1, "{file}");
         let crfs: Vec<_> = read_bytes("encoders", file.as_bytes()).iter().map(|r| r.crf).collect();
         assert_eq!(crfs, [Some(30.0)]);
+    }
+
+    #[test]
+    fn a_reader_that_knows_no_encoder_leaves_another_encoders_line_out() {
+        let info = MediaInfo { codec: "h264".into(), width: 640, height: 360, fps: 24.0, duration_s: 60.0, ..Default::default() };
+        let svt = Record::new(&info, 1e6, 93.0, 5, "whole", 30.0, "tune=0");
+        let aom = Record { encoder: Some("aom".into()), ..svt.clone() };
+        // What readers before the `encoder` field keep: any line up to format 1.
+        let older_keeps = |r: &Record| {
+            let mut v = serde_json::to_value(line_to_write(r)).unwrap();
+            v.as_object_mut().unwrap().remove("encoder");
+            serde_json::from_value::<Record>(v).unwrap().format <= 1
+        };
+        assert!(older_keeps(&svt));
+        assert!(!older_keeps(&aom), "an older reader would take this aom line for an SVT-AV1 encode");
+        assert_eq!(line_to_write(&svt).format, FORMAT);
     }
 
     fn scratch(name: &str) -> PathBuf {

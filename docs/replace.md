@@ -46,7 +46,10 @@ single output files.
   the output folder, and the replacement says so. The copy is yours alone while it is made
   and read again, whatever the folder gives new files. An output made beside its original,
   which would stay the file it is, does not take the original's place unless it is yours
-  alone; a copy of your own made under its name can. A report cannot
+  alone; a copy of your own made under its name can. A file counts as not yours alone when
+  its group can write to it and that group has other members, so with a shared group and a
+  umask that leaves group write on, every output goes in as a copy (and one made beside its
+  original is refused): for a while the drive holds it twice. A report cannot
   get past the record by naming a file another way (through a link to its folder, or
   `/proc/self/root`): paths are compared with their folders resolved (the record's own too,
   as it is read: a folder moved since with a link left at its old name, or a line an earlier

@@ -1300,8 +1300,9 @@ fn move_by_copy(file: &OpenFile, from: &Path, to: &Path, bytes: u64, hash: Optio
     // The permissions a rename would have kept, less others' leave to write to a copy made
     // because the file was not this user's alone.
     let keep = if hash.is_some() { 0o755 } else { 0o777 };
-    if let Ok(m) = file.file.metadata() {
-        let _ = copy.file.set_permissions(std::fs::Permissions::from_mode(m.mode() & keep));
+    let given = file.file.metadata().and_then(|m| copy.file.set_permissions(std::fs::Permissions::from_mode(m.mode() & keep)));
+    if let Err(e) = given {
+        eprintln!("warning: the copy at {} is left readable by you alone: its permissions could not be set ({e})", to.display());
     }
     land(&part, to, &copy).inspect_err(|_| drop(std::fs::remove_file(&part))).with_context(|| format!("cannot name the copy {}", to.display()))?;
     // The copy's name on the drive before the only other name goes.

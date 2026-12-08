@@ -3501,3 +3501,47 @@ fn an_encode_killed_once_its_line_was_in_the_log_is_done_and_can_replace_its_ori
     c.encode(&[&src], &[]).ok().has("encoded 0, skipped 0, failed 0, already done 1");
     replaces(&c);
 }
+
+#[test]
+#[ignore = "needs ffmpeg with libsvtav1, libaom and libvmaf"]
+fn a_libaom_encode_is_searched_checked_whole_and_repaired_in_whole_crf_steps() {
+    let c = Case::new("aom");
+    // 24 s at 12 fps, 320x180 (libaom is slow): easy but for 12 s to 16 s, in the second of
+    // three ten-second GOPs.
+    c.ffmpeg(&[
+        "-f", "lavfi", "-i", "testsrc2=s=320x180:r=12:d=12", "-f", "lavfi", "-i", "life=s=320x180:r=12:mold=10:ratio=0.1:seed=1:death_color=#C83232:life_color=#00ff00,trim=duration=4",
+        "-f", "lavfi", "-i", "testsrc2=s=320x180:r=12:d=8", "-f", "lavfi", "-i", "sine=f=440:d=24",
+        "-filter_complex", "[0:v]format=yuv420p[a];[1:v]format=yuv420p[b];[2:v]format=yuv420p[c];[a][b][c]concat=n=3:v=1:a=0[v]",
+        "-map", "[v]", "-map", "3:a", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "16", "-c:a", "aac", "-b:a", "64k", "weak.mp4",
+    ]);
+    let src = c.videos().join("weak.mp4");
+    let r = c.av1opt(&["encode", "-o", c.out().to_str().unwrap(), "--encoder", "aom", src.to_str().unwrap()]);
+    r.ok().has("libaom cpu-used 4").has("verifying: the whole video against its source").has("encoding again:").lacks("spot check at");
+    let rep = c.report("weak");
+    assert_eq!(rep["encoder"], "aom", "{rep}");
+    assert!(rep["svt_params"].as_str().unwrap().starts_with("encoder=libaom-av1:cpu-used=4:"), "{rep}");
+    assert!(rep["notes"].to_string().contains("libaom settings: encoder=libaom-av1") && !rep["notes"].to_string().contains("SVT-AV1"), "{rep}");
+    // Whole CRFs only: the search's trials, the encode, the stretches encoded again.
+    let whole = |v: &Value| v.as_f64().is_some_and(|x| x.fract() == 0.0);
+    assert!(whole(&rep["crf"]) && rep["search"].as_array().unwrap().iter().all(|t| whole(&t["crf"])), "{rep}");
+    let w = &rep["whole"];
+    let stretches = w["stretches"].as_array().unwrap();
+    assert!(!stretches.is_empty() && stretches.iter().all(|s| whole(&s["crf"])), "{rep}");
+    // The weak stretch is among them, and was lifted.
+    assert!(stretches.iter().any(|s| s["start_secs"].as_f64().unwrap() <= 12.0 && s["vmaf"].as_f64() > s["vmaf_before"].as_f64()), "{rep}");
+    for field in ["mean_vmaf", "lowest_vmaf", "lowest_before", "mean_before", "floor", "secs"] {
+        assert!(w[field].as_f64().is_some_and(f64::is_finite), "{field}: {rep}");
+    }
+    assert!(w["lowest_vmaf"].as_f64() > w["lowest_before"].as_f64(), "{rep}");
+    // The spliced video: every frame, in step with the source, GOPs where they were, and dav1d
+    // reads it without a word.
+    let out = c.out().join("weak.mp4");
+    assert_eq!(frames(&out), 288);
+    assert_in_step(&out, &src, "1");
+    assert_eq!(key_frames(&out), [0, 120, 240]);
+    let o = Command::new(ffmpeg_bin()).args(["-v", "warning", "-nostdin", "-c:v", "libdav1d", "-i"]).arg(&out).args(["-f", "null", "-"]).output().unwrap();
+    assert!(o.status.success() && o.stderr.is_empty(), "{}", String::from_utf8_lossy(&o.stderr));
+    // Its history line names libaom, which keeps it out of the estimates.
+    let history = std::fs::read_to_string(c.dir.join("data/av1opt/history.jsonl")).unwrap();
+    assert!(history.lines().count() == 1 && history.contains("\"encoder\":\"aom\""), "{history}");
+}

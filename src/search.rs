@@ -89,10 +89,15 @@ impl Encoder {
 /// libaom's speed: 4 is what was measured against SVT-AV1 (see [`Encoder::Aom`]).
 pub const AOM_CPU_USED: u8 = 4;
 
-/// Frames libaom looks ahead (it holds them, and more of its own, in memory). ffmpeg leaves
-/// it at libaom's own default of 35 for good quality; 48 is what the clips were measured
-/// with.
-const AOM_LAG: u32 = 48;
+/// Frames libaom looks ahead for a picture of `width` x `height`: it holds them, and more of
+/// its own, in memory. On a generated 1080p clip at these settings ffmpeg peaked at 1.16 GB with
+/// 35 frames (libaom's own default) and 1.34 GB with 48, about 14 MB a frame on top of 0.67 GB.
+/// Four times the picture is about four times that: 5.4 GB at 4K with 48 (over the 5 GB a run
+/// is often held to), 4.0 GB with 24, which is what pictures above 1440p get. (4K is reckoned,
+/// not measured. 35 frames against 48 made the 1080p clip 0.2% larger.)
+fn aom_lag(width: u32, height: u32) -> u32 {
+    if u64::from(width) * u64::from(height) > 2560 * 1440 { 24 } else { 48 }
+}
 
 /// libaom's tiles for a picture of `width` x `height`, as columns x rows. Tiles are parts of a
 /// frame encoded side by side: libaom's row threads work inside each, so without them a
@@ -189,7 +194,7 @@ impl EncodeSettings {
     pub fn full_params(&self) -> String {
         if self.encoder == Encoder::Aom {
             let (columns, rows) = aom_tiles(self.size.0, self.size.1);
-            return format!("encoder=libaom-av1:cpu-used={}:row-mt=1:tiles={columns}x{rows}:lag-in-frames={AOM_LAG}:keyint={}", self.preset, self.aom_keyint());
+            return format!("encoder=libaom-av1:cpu-used={}:row-mt=1:tiles={columns}x{rows}:lag-in-frames={}:keyint={}", self.preset, aom_lag(self.size.0, self.size.1), self.aom_keyint());
         }
         let sets = |key: &str| self.params.split(':').any(|p| p.split_once('=').is_some_and(|(k, _)| k.trim() == key));
         let own = (!self.params.is_empty()).then(|| self.params.clone());
@@ -234,7 +239,7 @@ impl EncodeSettings {
         let keyint = self.aom_keyint().to_string();
         [
             "-c:v:0", "libaom-av1", "-cpu-used:v:0", &self.preset.to_string(), "-row-mt:v:0", "1",
-            "-tiles:v:0", &format!("{columns}x{rows}"), "-lag-in-frames:v:0", &AOM_LAG.to_string(),
+            "-tiles:v:0", &format!("{columns}x{rows}"), "-lag-in-frames:v:0", &aom_lag(self.size.0, self.size.1).to_string(),
             "-g:v:0", &keyint, "-keyint_min:v:0", &keyint,
             "-pix_fmt:v:0", self.pix_fmt_out, "-crf:v:0", &(crf.floor().max(0.0) as u32).to_string(), "-b:v:0", "0",
         ]
@@ -992,6 +997,15 @@ pub const VMAF_PER_CRF: f64 = 0.5;
 /// How much that drop grows with each CRF step: on the measured curves it went from about
 /// 0.15 VMAF per step at CRF 22 to 0.65 at CRF 44.
 const SLOPE_RISE: f64 = 0.02;
+
+// libaom (`--encoder aom`) goes by the same three numbers, and only its step differs (see
+// [`Encoder::crf_step`]). On the eight 1080p clips the rig measured it on at cpu-used 4, its
+// CRF crossed VMAF 93 at 36.2 on average (28.0 to 47.3), where SVT-AV1 preset 5 crossed at 36.2
+// too; its drop per CRF step was 0.24 around CRF 25, 0.36 around 31 and 0.52 around 37 (0.33
+// to 0.62 per clip near 93), against SVT-AV1's 0.34 around 29, 0.46 around 35 and 0.58 around
+// 41. Generated 2 s clips at 640x360 (CRF 28 to 40, far below 93) agreed on a fractal zoom,
+// 0.37 a step for both with the same VMAF at each CRF, and not on a cellular automaton, where
+// libaom fell 0.88 a step and SVT-AV1 0.58.
 
 /// CRF where a curve of the usual shape through one measured point reaches `target`. A
 /// straight line with the usual slope steps too far toward low CRFs, where the curve flattens,
@@ -2373,7 +2387,7 @@ mod tests {
         let counted = EncodeSettings { keyint_frames: Some(300), ..pal.clone() };
         assert!(args(&counted, 30.0).contains("-g:v:0 300 -keyint_min:v:0 300 "));
         let uhd = EncodeSettings::for_source(&info(3840, 2160, 60.0), 5, DEFAULT_PARAMS).with_aom();
-        assert!(args(&uhd, 30.0).contains("-tiles:v:0 4x2 ") && args(&uhd, 30.0).contains("-g:v:0 600 "));
+        assert!(args(&uhd, 30.0).contains("-tiles:v:0 4x2 -lag-in-frames:v:0 24 -g:v:0 600 "), "{}", args(&uhd, 30.0));
         assert_eq!(aom_tiles(2560, 1440), (2, 1));
         // Whole numbers only, never below libaom's lowest.
         assert!(args(&hd, 0.5).contains("-crf:v:0 0 ") && args(&hd, 63.0).contains("-crf:v:0 63 "));

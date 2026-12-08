@@ -15,11 +15,13 @@ uneven video and the stretches of an uneven one that are encoded again without i
 times, sound and frame order of the joined file against the source), `replace` with `--undo` on a
 real output, `scan` on a folder with a candidate, an AV1 file and a broken one (nothing in
 the folder touched) and its `--hours` pick, `dups` on a smaller copy, a byte-identical copy and two cut copies, and
-`bench` with its remembered sample encodes and `--save` feeding `encode --tuned`. With `--features ui` it also drives a real server: a paused queue (ffmpeg
+`bench` with its remembered sample encodes and `--save` feeding `encode --tuned`, and a
+libaom encode (`--encoder aom`, about two minutes alone) searched, checked whole and repaired
+in whole CRF steps. With `--features ui` it also drives a real server: a paused queue (ffmpeg
 stopped in place, the wait left out of the timings), cancelling a running and a held job,
 queueing it again, closing the app in the middle of an encode and going on after the next
 start, replacing an original from History, and a watched folder (a video there before, a
-new one worth encoding, one in AV1 and one still being written). It needs an ffmpeg with libsvtav1, libvmaf, libx264 and libx265
+new one worth encoding, one in AV1 and one still being written). It needs an ffmpeg with libsvtav1, libvmaf, libx264, libx265, libaom and libdav1d
 (`AV1OPT_FFMPEG`, `AV1OPT_FFPROBE`), which is why a plain `cargo test` leaves it out.
 
 `cargo test` covers the CRF search (exactness against brute force, trial count and misses on

@@ -670,6 +670,8 @@ pub fn optimize(tools: &Tools, input: &Path, out_dir: &Path, may_write: &dyn Fn(
             (enc, search::AOM_CPU_USED, aom_params.as_str())
         }
     };
+    // How the messages name the speed.
+    let speed = if enc.encoder.is_svt() { format!("preset {preset}") } else { format!("libaom cpu-used {preset}") };
     let model = search::vmaf_model(&info);
 
     eprintln!(
@@ -691,6 +693,8 @@ pub fn optimize(tools: &Tools, input: &Path, out_dir: &Path, may_write: &dyn Fn(
             (None, Some(why)) => format!("tuned settings for {class} not used, {why}; `av1opt bench` measures them again: preset {preset}, {svt_params}"),
             (None, None) => format!("no tuned settings for {class}: preset {preset}, {svt_params}"),
         });
+    } else if !enc.encoder.is_svt() {
+        notes.push(format!("libaom settings: {svt_params}"));
     } else if svt_params != search::DEFAULT_PARAMS {
         notes.push(format!("SVT-AV1 parameters: {svt_params}"));
     }
@@ -769,7 +773,7 @@ pub fn optimize(tools: &Tools, input: &Path, out_dir: &Path, may_write: &dyn Fn(
             // lifts its mean: the search aims at the mean there will be then.
             let lift_to = repaired_after.then_some(o.target_vmaf - VERIFY_SLACK + search::LIFT_ABOVE_FLOOR);
             let counted = if repaired_after { format!(" once stretches below {} are encoded again", o.target_vmaf - VERIFY_SLACK) } else { String::new() };
-            eprintln!("searching CRF for VMAF >= {}{counted} ({model}, preset {preset}), from CRF {start_crf}{learned}", o.target_vmaf);
+            eprintln!("searching CRF for VMAF >= {}{counted} ({model}, {speed}), from CRF {start_crf}{learned}", o.target_vmaf);
             let count = |secs: f64| o.samples.unwrap_or_else(|| search::sample_count(secs));
             let secs = search::clip_secs(&info, o.sample_secs.unwrap_or(search::SAMPLE_SECS));
             // What a search that has to mind the worst stretch goes by.
@@ -788,7 +792,7 @@ pub fn optimize(tools: &Tools, input: &Path, out_dir: &Path, may_write: &dyn Fn(
             // Where the mean is measured and brought to the target afterwards, the answer need
             // not lean toward quality, and can start a little short of what it will end at.
             let first = if repaired_after { SearchParams { target_vmaf: o.target_vmaf - search::AIM_LOW, landing: search::Landing::Nearest, ..params } } else { params };
-            tools.emit(Event::Phase { phase: "searching".into(), detail: format!("VMAF >= {} ({model}, preset {preset}), from CRF {start_crf}", o.target_vmaf) });
+            tools.emit(Event::Phase { phase: "searching".into(), detail: format!("VMAF >= {} ({model}, {speed}), from CRF {start_crf}", o.target_vmaf) });
             let (best, trials) = search::search(&mut lab, &enc, &first)?;
             (best, trials, Some(lab), Some(params), Some(again))
         }
@@ -982,7 +986,7 @@ pub fn optimize(tools: &Tools, input: &Path, out_dir: &Path, may_write: &dyn Fn(
             eprintln!("note: {n}");
             tools.emit(Event::Note { text: n.clone() });
         }
-        tools.emit(Event::Phase { phase: "encoding".into(), detail: format!("crf {}, preset {preset}", best.crf) });
+        tools.emit(Event::Phase { phase: "encoding".into(), detail: format!("crf {}, {speed}", best.crf) });
         tools.run_with_progress(&args, out_duration, "encoding")?;
         (streams, None, None)
     };
@@ -1059,7 +1063,7 @@ pub fn optimize(tools: &Tools, input: &Path, out_dir: &Path, may_write: &dyn Fn(
         lifted_crf = lifted_crf.map(|_| crf);
         tools.emit(Event::Chosen { crf, vmaf: goal_for(&best), predicted_savings: 1.0 - best.size_ratio });
         let (args, _) = full_encode_args(input, &info, &enc, crf, o.container, o.audio, &covers, &meta, &o.meta, cut_inputs.as_ref(), &partial, &mut Vec::new());
-        tools.emit(Event::Phase { phase: "encoding".into(), detail: format!("crf {crf}, preset {preset}") });
+        tools.emit(Event::Phase { phase: "encoding".into(), detail: format!("crf {crf}, {speed}") });
         tools.run_with_progress(&args, out_duration, "encoding")?;
         verified = check(&best, &mut notes);
         encode_secs += t.secs(tools);
@@ -1118,7 +1122,7 @@ pub fn optimize(tools: &Tools, input: &Path, out_dir: &Path, may_write: &dyn Fn(
                 search_secs += t2.secs(tools);
                 let t3 = tools.stopwatch();
                 let (args, _) = full_encode_args(input, &info, &enc, best.crf, o.container, o.audio, &covers, &meta, &o.meta, cut_inputs.as_ref(), &partial, &mut Vec::new());
-                tools.emit(Event::Phase { phase: "encoding".into(), detail: format!("crf {}, preset {preset}", best.crf) });
+                tools.emit(Event::Phase { phase: "encoding".into(), detail: format!("crf {}, {speed}", best.crf) });
                 tools.run_with_progress(&args, out_duration, "encoding")?;
                 verified = check(&best, &mut notes);
                 encode_secs = t3.secs(tools);

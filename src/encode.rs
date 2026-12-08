@@ -786,7 +786,7 @@ pub fn optimize(tools: &Tools, input: &Path, out_dir: &Path, may_write: &dyn Fn(
             // A stretch that fails after all is searched for among samples long enough to
             // score like it.
             let again = if mean_only { lasting() } else { pos.clone() };
-            let cache = search::TrialCache::open(input, size, &pos, tools.encoder_version(), !o.fresh_search, lift_to, search::full_range(&info));
+            let cache = search::TrialCache::open(input, size, &pos, &tools.trials_version(enc.encoder), !o.fresh_search, lift_to, search::full_range(&info));
             let mut lab = search::Lab::new(tools, input, &info, &tmp.path, pos.clone(), vmaf_threads, cache).lifting(lift_to);
             let params = SearchParams { target_vmaf: o.target_vmaf, min_crf: o.min_crf, max_crf: o.max_crf, start_crf, max_size_ratio, worst_sample: None, landing: search::Landing::SafeSide, crf_step: enc.encoder.crf_step() };
             // Where the mean is measured and brought to the target afterwards, the answer need
@@ -1091,7 +1091,7 @@ pub fn optimize(tools: &Tools, input: &Path, out_dir: &Path, may_write: &dyn Fn(
         let for_the_mean = pos.len();
         pos.extend(apart(&low.windows, AGAIN_SAMPLES).iter().map(|w| (w.0, w.1)));
         // (A mean counted this way is another number from one over all the clips.)
-        let measured_as = format!("{}|mean of the first {for_the_mean} clips", tools.encoder_version());
+        let measured_as = format!("{}|mean of the first {for_the_mean} clips", tools.trials_version(enc.encoder));
         let cache = search::TrialCache::open(input, size, &pos, &measured_as, !o.fresh_search, None, search::full_range(&info));
         let mut lab = search::Lab::new(tools, input, &info, &tmp.path, pos, vmaf_threads, cache).mean_of_first(for_the_mean);
         let start_crf = (best.crf - ((aim - lowest) / search::VMAF_PER_CRF).max(1.0)).floor().max(o.min_crf as f64) as u8;

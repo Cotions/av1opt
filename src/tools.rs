@@ -51,6 +51,25 @@ fn encoder_version_within(ffmpeg: &str, limit: std::time::Duration) -> (String, 
     (version, late.get())
 }
 
+/// Which libaom `ffmpeg` encodes with, as libaom names itself when ffmpeg starts it
+/// (`[libaom-av1 @ 0x...] v3.15.2`), given `limit`; None if it does not say in time. An ffmpeg
+/// that loads libaom from the system stays the same ffmpeg when libaom is updated, as with
+/// SVT-AV1 in [`encoder_version_within`].
+fn libaom_version_within(ffmpeg: &str, limit: std::time::Duration) -> Option<String> {
+    let mut command = Command::new(ffmpeg);
+    command.args(["-hide_banner", "-f", "lavfi", "-i", "color=black:s=64x64:r=1", "-frames:v", "1", "-c:v", "libaom-av1", "-cpu-used", "8", "-f", "null", "-"]);
+    answer_within(command, limit).and_then(|(_, _, errors)| libaom_version(&errors))
+}
+
+/// The version libaom gives in what ffmpeg prints as it starts the encoder: the line of
+/// ffmpeg's `libaom-av1` that is nothing but a version (`aom_codec_version_str`).
+fn libaom_version(log: &str) -> Option<String> {
+    log.lines().find_map(|l| {
+        let v = l.strip_prefix("[libaom-av1 @ ")?.split_once("] ")?.1.trim();
+        (v.starts_with('v') && v[1..].starts_with(|c: char| c.is_ascii_digit()) && !v.contains(' ')).then(|| v.to_string())
+    })
+}
+
 /// What `command` printed, its output and its errors, if it ended within `limit`. One still
 /// going then is killed, and there is no answer.
 fn answer_within(mut command: Command, limit: std::time::Duration) -> Option<(std::process::ExitStatus, String, String)> {
@@ -418,6 +437,8 @@ pub struct Tools {
     /// First line of `ffmpeg -version`, asked for once.
     /// [`Tools::encoder_version`], and whether a question about it went unanswered.
     version: std::sync::OnceLock<(String, bool)>,
+    /// Which libaom ffmpeg encodes with, asked once and only of a run that uses it.
+    libaom: std::sync::OnceLock<Option<String>>,
     /// Whether ffmpeg and ffprobe can open files by way of av1opt's descriptors, asked once.
     reach: std::sync::OnceLock<bool>,
     /// How long a run may go without moving, see [`Watchdog`].
@@ -433,7 +454,7 @@ impl Tools {
             }
             works
         });
-        Tools { ffmpeg, ffprobe, side_by_side_cap: cap.clone(), cap, hooks: None, version: std::sync::OnceLock::new(), reach: std::sync::OnceLock::new(), stall_limit: STALL_LIMIT }
+        Tools { ffmpeg, ffprobe, side_by_side_cap: cap.clone(), cap, hooks: None, version: std::sync::OnceLock::new(), libaom: std::sync::OnceLock::new(), reach: std::sync::OnceLock::new(), stall_limit: STALL_LIMIT }
     }
 
     /// Sets what each chunk encode gets when several run at once. Every other ffmpeg run is
@@ -454,6 +475,7 @@ impl Tools {
             side_by_side_cap: self.side_by_side_cap.clone(),
             hooks: self.hooks.clone(),
             version: self.version.clone(),
+            libaom: self.libaom.clone(),
             reach: self.reach.clone(),
             stall_limit: self.stall_limit,
         })
@@ -483,6 +505,21 @@ impl Tools {
     pub fn encoder_build(&self) -> Option<&str> {
         let (version, late) = self.asked_version();
         (!late).then_some(version.as_str())
+    }
+
+    /// What trials measured with `encoder` are kept under: [`Tools::encoder_version`], and for
+    /// libaom its own version besides, which an ffmpeg loading it from the system does not
+    /// change with. SVT-AV1's is the version alone, as it has always been, so the trials kept
+    /// before still count.
+    pub fn trials_version(&self, encoder: crate::search::Encoder) -> String {
+        let version = self.encoder_version();
+        match encoder {
+            crate::search::Encoder::Svt => version.to_string(),
+            crate::search::Encoder::Aom => {
+                let libaom = self.libaom.get_or_init(|| libaom_version_within(&self.ffmpeg, QUESTION_LIMIT));
+                format!("{version} | libaom {}", libaom.as_deref().unwrap_or("of no version told"))
+            }
+        }
     }
 
     fn asked_version(&self) -> &(String, bool) {
@@ -1012,7 +1049,7 @@ mod tests {
     use super::*;
 
     fn capped(cap: &str, part: &str) -> Tools {
-        Tools { ffmpeg: "ffmpeg".into(), ffprobe: "ffprobe".into(), cap: Some(cap.into()), side_by_side_cap: Some(part.into()), hooks: None, version: Default::default(), reach: Default::default(), stall_limit: STALL_LIMIT }
+        Tools { ffmpeg: "ffmpeg".into(), ffprobe: "ffprobe".into(), cap: Some(cap.into()), side_by_side_cap: Some(part.into()), hooks: None, version: Default::default(), libaom: Default::default(), reach: Default::default(), stall_limit: STALL_LIMIT }
     }
 
     #[test]
@@ -1125,6 +1162,44 @@ mod tests {
         crate::files::write_script(&ffmpeg, "echo 'ffmpeg version test'; echo 'Svt[info]: SVT [version]:\tSVT-AV1 Encoder Lib v3.0.0' >&2\n");
         assert!(!encoder_version_within(&ffmpeg.to_string_lossy(), Duration::from_secs(10)).1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trials_of_libaom_are_kept_under_its_version_and_svt_av1_s_under_the_build_alone() {
+        let dir = room("libaom-version");
+        let ffmpeg = dir.join("ffmpeg");
+        let script = |libaom: &str| {
+            format!(
+                "case \"$*\" in *-version*) echo 'ffmpeg version test'; exit 0;; *libsvtav1*) echo 'Svt[info]: SVT [version]:\tSVT-AV1 Encoder Lib v3.0.0' >&2; exit 0;; *libaom-av1*) echo '[libaom-av1 @ 0x5d1] {libaom}' >&2; echo '[libaom-av1 @ 0x5d1] Neither bitrate nor constrained quality specified, using default CRF of 32' >&2;; esac\n"
+            )
+        };
+        let asked = |libaom: &str| {
+            crate::files::write_script(&ffmpeg, &script(libaom));
+            let tools = Tools::new(ffmpeg.to_string_lossy().into_owned(), "ffprobe".into(), None);
+            (tools.trials_version(crate::search::Encoder::Svt), tools.trials_version(crate::search::Encoder::Aom))
+        };
+        let (svt, aom) = asked("v3.8.2");
+        assert_eq!(svt, "ffmpeg version test | SVT-AV1 Encoder Lib v3.0.0", "what SVT-AV1's trials were always kept under");
+        assert_eq!(aom, "ffmpeg version test | SVT-AV1 Encoder Lib v3.0.0 | libaom v3.8.2");
+        // The same ffmpeg with libaom updated under it.
+        let (svt_after, aom_after) = asked("v3.15.2");
+        assert_eq!(svt_after, svt);
+        assert_ne!(aom_after, aom);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn libaom_tells_its_version_in_its_own_line() {
+        let log = "Stream #0:0 -> #0:0 (wrapped_avframe (native) -> av1 (libaom-av1))\n[libaom-av1 @ 0x59d1340a0bc0] v3.15.2\n[libaom-av1 @ 0x59d1340a0bc0] Neither bitrate nor constrained quality specified, using default CRF of 32\n";
+        assert_eq!(libaom_version(log).as_deref(), Some("v3.15.2"));
+        assert_eq!(libaom_version("[libaom-av1 @ 0x1] v3.13.1-123-gabcdef\n").as_deref(), Some("v3.13.1-123-gabcdef"));
+        assert_eq!(libaom_version("Unknown encoder 'libaom-av1'\n"), None);
+        assert_eq!(libaom_version("[libaom-av1 @ 0x1] Neither bitrate nor constrained quality specified\n"), None);
+        // And the real one does, where there is one to ask.
+        if let Some(tools) = real_tools("libaom_tells_its_version_in_its_own_line") {
+            let version = libaom_version_within(&tools.ffmpeg, QUESTION_LIMIT).expect("the real ffmpeg's libaom told no version");
+            assert!(version.starts_with('v'), "{version}");
+        }
     }
 
     #[test]

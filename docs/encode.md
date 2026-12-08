@@ -367,7 +367,8 @@ from two input folders), the second is reported as a name collision instead of b
 and the repairs of weak stretches with libaom (`libaom-av1`) instead of SVT-AV1, so that whole
 runs can be measured. On clips libaom at `cpu-used` 4 made files about a fifth smaller than
 SVT-AV1 at the same VMAF, for many times the processor time. It is not a finished mode: the
-estimates, the page and `bench` know SVT-AV1 only.
+estimates and `bench` know SVT-AV1 only, and the page shows such an encode's `cpu-used` where
+SVT-AV1's preset would be ("libaom cpu-used 4").
 
 libaom gets `cpu-used` 4, row threads, tiles by size (2x1 at 1080p, 4x2 at 4K), 10-bit, a
 look-ahead of 48 frames (24 above 1440p, for memory: 1.3 GB at 1080p), and closed groups of
@@ -375,9 +376,13 @@ pictures of av1opt's key frame gap: `-g` and `-keyint_min` both at ten seconds o
 leaves no key frames at scene cuts (ffmpeg gives libaom a smallest gap only when the two are
 equal), and no forward key frames (libaom's own default). Every key frame then starts with its own sequence header, so a stretch encoded
 again can be put in place of the one it repairs. Its CRF takes whole numbers (0-63) where SVT-AV1's takes quarter steps,
-and the search and the repairs keep to them.
+and the search and the repairs keep to them. libaom writes HDR signalling into the stream's
+sequence header but no mastering display or light level metadata into it (SVT-AV1 does): an HDR10
+encode carries those in the container only.
 
-Its trials are kept apart from SVT-AV1's (the settings that key them name the encoder), its
+Its trials are kept apart from SVT-AV1's (the settings that key them name the encoder) and
+under libaom's version besides ffmpeg's, so that a libaom updated under an ffmpeg that loads it
+from the system has them measured again; its
 report says `"encoder": "aom"`, and its history line says the same, which keeps it out of
 everything that reads the history. It encodes in one pass: `--scenes`, `--tuned` and
 `--svt-params` are refused with it, and `--preset` is not used.

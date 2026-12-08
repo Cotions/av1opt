@@ -5,7 +5,7 @@ ignored, as the XDG specification says, and the default under the home folder is
 
 | Variable | What it does |
 |---|---|
-| `AV1OPT_FFMPEG`, `AV1OPT_FFPROBE` | The programs used where `--ffmpeg` and `--ffprobe` are not given. |
+| `AV1OPT_FFMPEG`, `AV1OPT_FFPROBE` | The programs used where `--ffmpeg` and `--ffprobe` are not given. [ffmpeg-build.md](ffmpeg-build.md) builds a faster pair that writes the same files. |
 | `AV1OPT_HISTORY` | The file of past encodes the estimates learn from, instead of `~/.local/share/av1opt/history.jsonl`. It has to name a file: a folder is said once and no history is used. |
 | `AV1OPT_DEBUG` | Any value prints every ffmpeg command. |
 | `AV1OPT_UI_TOKEN` | The sign-in token of `av1opt ui`, at least 16 letters or digits, for a wrapper that loads the page itself. |

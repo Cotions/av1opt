@@ -66,6 +66,7 @@ six-core machine. `scan --hours 8` picks the videos that save the most in a nigh
 ## More
 
 - [Environment variables](docs/environment.md)
+- [A faster FFmpeg build](docs/ffmpeg-build.md) that writes the same files
 - [Lessons baked in](docs/lessons.md): what went wrong along the way and what the code does about it
 - [Tests](docs/tests.md)
 

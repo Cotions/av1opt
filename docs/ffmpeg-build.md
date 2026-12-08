@@ -50,7 +50,8 @@ export AV1OPT_FFMPEG=~/.local/opt/av1opt-ffmpeg/bin/ffmpeg
 export AV1OPT_FFPROBE=~/.local/opt/av1opt-ffmpeg/bin/ffprobe
 ```
 
-`J=4 scripts/build-ffmpeg.sh` uses four jobs instead of all processors. Run again, it builds
+`J=4 scripts/build-ffmpeg.sh` uses four jobs instead of all processors. `--fetch` only
+downloads the tools and sources, for a build later without a network. Run again, it builds
 only what is missing; the logs are in `work/logs` in the folder.
 
 To see whether the new build writes the same files as the one you used before:

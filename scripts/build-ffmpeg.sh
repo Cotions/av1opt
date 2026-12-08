@@ -1,5 +1,5 @@
 #!/bin/bash
-# build-ffmpeg.sh [FOLDER]: builds an ffmpeg and ffprobe for av1opt into FOLDER/bin (default
+# build-ffmpeg.sh [--fetch] [FOLDER]: builds an ffmpeg and ffprobe for av1opt into FOLDER/bin (default
 # ~/.local/opt/av1opt-ffmpeg), from the same sources as the BtbN static build of 2026-11-01
 # ("ffmpeg-master-latest-linux64-gpl", FFmpeg N-128273-g836436cfb9), only with what av1opt needs
 # and with SVT-AV1 and libvmaf compiled with link-time optimisation. See docs/ffmpeg-build.md.
@@ -25,9 +25,12 @@
 # while it builds and about 6 minutes on six cores; FOLDER/work can be removed afterwards (it
 # only makes a rebuild faster). Everything it writes is in FOLDER.
 #
+# --fetch only downloads the tools and the sources, so that the build can be run later offline.
 # J (environment) is the number of parallel jobs, default all processors.
 set -euo pipefail
 
+FETCH_ONLY=
+[ "${1:-}" != --fetch ] || { FETCH_ONLY=1; shift; }
 DEST=$(readlink -m "${1:-$HOME/.local/opt/av1opt-ffmpeg}")
 W=$DEST/work
 J=${J:-$(nproc)}
@@ -114,6 +117,9 @@ step_sources() {
     checkout x264 https://code.videolan.org/videolan/x264.git $X264_COMMIT
     checkout zlib https://github.com/madler/zlib.git $ZLIB_COMMIT
     checkout ffmpeg https://github.com/FFmpeg/FFmpeg.git $FFMPEG_COMMIT
+    # The pinned opus wants its model data beside the sources (its autogen.sh fetches it; the
+    # script it uses checks the hash).
+    [ -f "$W/src/opus/dnn/fargan_data.h" ] || (cd "$W/src/opus" && sh dnn/download_model.sh $OPUS_MODEL_SHA) > "$W/logs/opus-model.log" 2>&1
 }
 
 meson_lib() { # meson_lib NAME SOURCE [options]: a static library, built in work/build/NAME
@@ -128,12 +134,10 @@ step_zlib() {
     (cd "$W/build/zlib" && ./configure --prefix="$P" --static && make -j"$J" install) > "$W/logs/zlib.log" 2>&1
 }
 
-# The pinned opus wants its model data beside the sources (its autogen.sh fetches it; the script
-# it uses checks the hash). The downloaded build makes opus with autotools from a copy without
+# The downloaded build makes opus with autotools from a copy without
 # tags, which then calls itself "unknown"; meson refuses such a copy unless a file names the
 # version, so it is built here from a copy without .git that says the same.
 step_opus() {
-    [ -f "$W/src/opus/dnn/fargan_data.h" ] || (cd "$W/src/opus" && sh dnn/download_model.sh $OPUS_MODEL_SHA) > "$W/logs/opus-model.log" 2>&1
     rm -rf "$W/build/opus-src"; cp -a "$W/src/opus" "$W/build/opus-src"; rm -rf "$W/build/opus-src/.git"
     echo 'PACKAGE_VERSION="unknown"' > "$W/build/opus-src/package_version"
     meson_lib opus "$W/build/opus-src" -Dextra-programs=disabled -Dtests=disabled -Ddocs=disabled
@@ -201,9 +205,13 @@ if [ "$(cat "$W/pins" 2>/dev/null)" != "$pins" ]; then
     rm -rf "$W/build" "$P"; mkdir -p "$W/build"
     echo "$pins" > "$W/pins"
 fi
-log "building in $W with $J jobs (logs in $W/logs)"
+log "working in $W with $J jobs (logs in $W/logs)"
 [ -x "$W/tools/bin/ninja" ] || { log tools; step_tools; }
 log sources; step_sources
+if [ -n "$FETCH_ONLY" ]; then
+    log "fetched; run again without --fetch to build"
+    exit 0
+fi
 [ -f "$P/lib/libz.a" ] || { log zlib; step_zlib; }
 [ -f "$P/lib/libopus.a" ] || { log opus; step_opus; }
 [ -f "$P/lib/libdav1d.a" ] || { log dav1d; step_dav1d; }

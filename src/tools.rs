@@ -80,6 +80,14 @@ fn answer_within(mut command: Command, limit: std::time::Duration) -> Option<(st
     Some((status, stdout.join().ok()?, stderr.join().ok()?))
 }
 
+/// Whether `ffmpeg` lists `encoder` among its encoders.
+pub fn has_encoder(ffmpeg: &str, encoder: &str) -> bool {
+    let mut command = Command::new(ffmpeg);
+    command.args(["-hide_banner", "-encoders"]);
+    answer_within(command, QUESTION_LIMIT)
+        .is_some_and(|(status, text, _)| status.success() && text.lines().any(|x| x.split_whitespace().nth(1) == Some(encoder)))
+}
+
 impl Capabilities {
     pub fn probe(ffmpeg: &str, ffprobe: &str) -> Self {
         let out = |prog: &str, arg: &str| -> Option<String> {

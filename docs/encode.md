@@ -361,6 +361,27 @@ are measured again.
 measures everything again. If two inputs would produce the same output name (same file name
 from two input folders), the second is reported as a name collision instead of being skipped.
 
+## libaom (hidden `--encoder aom`)
+
+`--encoder aom` is a prototype, left out of `--help`: it makes the search's trials, the encode
+and the repairs of weak stretches with libaom (`libaom-av1`) instead of SVT-AV1, so that whole
+runs can be measured. On clips libaom at `cpu-used` 4 made files about a fifth smaller than
+SVT-AV1 at the same VMAF, for many times the processor time. It is not a finished mode: the
+estimates, the page and `bench` know SVT-AV1 only.
+
+libaom gets `cpu-used` 4, row threads, tiles by size (2x1 at 1080p, 4x2 at 4K), 10-bit, a
+look-ahead of 48 frames, and closed groups of pictures of av1opt's key frame gap: `-g` and
+`-keyint_min` both at ten seconds of frames, which leaves no key frames at scene cuts (ffmpeg
+gives libaom a smallest gap only when the two are equal), and `enable-fwd-kf=0`. Every key
+frame then starts with its own sequence header, so a stretch encoded again can be put in place
+of the one it repairs. Its CRF takes whole numbers (0-63) where SVT-AV1's takes quarter steps,
+and the search and the repairs keep to them.
+
+Its trials are kept apart from SVT-AV1's (the settings that key them name the encoder), its
+report says `"encoder": "aom"`, and its history line says the same, which keeps it out of
+everything that reads the history. It encodes in one pass: `--scenes`, `--tuned` and
+`--svt-params` are refused with it, and `--preset` is not used.
+
 ## Exit status
 
 `encode` ends with 0 when no file failed (files skipped, already done or needing confirmation are no failure), 1 on

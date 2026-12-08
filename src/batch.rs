@@ -458,6 +458,9 @@ fn settings_key(o: &Options) -> String {
     if o.svt_params != crate::search::DEFAULT_PARAMS {
         k.push_str(&format!(" svt={}", o.svt_params));
     }
+    if !o.encoder.is_svt() {
+        k.push_str(&format!(" encoder={}", o.encoder.name()));
+    }
     if let Some(t) = &o.tuning {
         let picks: Vec<String> = t.classes.iter().map(|(c, x)| format!("{}:{}:{}", c.id(), x.preset, x.params)).collect();
         k.push_str(&format!(" tuned={}", picks.join(",")));
@@ -1181,7 +1184,7 @@ mod tests {
             container: encode::Container::Mp4, target_vmaf: 93.0, preset: 5, svt_params: crate::search::DEFAULT_PARAMS.into(), tuning: None,
             min_crf: 20, max_crf: 55, samples: None, sample_secs: None, min_savings: 0.15, force: false, overwrite: false, keep_temp: false,
             scenes: encode::Scenes::Off, workers: 1, meta: Default::default(), remove: Vec::new(), audio: encode::Audio::Keep, fresh_search: false,
-            out_dir_must_exist: false,
+            out_dir_must_exist: false, encoder: crate::search::Encoder::Svt,
         }
     }
 
@@ -1746,6 +1749,7 @@ mod tests {
             Options { remove: vec![(10.0, 20.0)], ..options() },
             Options { svt_params: "tune=0:enable-qm=0".into(), ..options() },
             Options { preset: 4, ..options() },
+            Options { encoder: crate::search::Encoder::Aom, ..options() },
         ];
         let mut keys: Vec<String> = other.iter().map(settings_key).chain([settings_key(&options())]).collect();
         keys.sort();

@@ -24,6 +24,9 @@ pub struct Options {
     pub preset: u8,
     /// SVT-AV1 parameters besides the CRF (`key=value:...`), normally [`search::DEFAULT_PARAMS`].
     pub svt_params: String,
+    /// The encoder: SVT-AV1, or libaom behind the hidden `--encoder aom`, which leaves
+    /// `preset`, `svt_params`, `tuning` and scenes aside.
+    pub encoder: search::Encoder,
     /// Benchmark picks per resolution class; where a class has one, it replaces `preset` and
     /// `svt_params`.
     pub tuning: Option<crate::tuning::Tuning>,
@@ -208,6 +211,9 @@ struct Report<'a> {
     first_crf: Option<f64>,
     /// Length of the output in seconds, for what share of it `whole.stretches` cover.
     video_secs: f64,
+    /// Absent: SVT-AV1. With libaom, `preset` is its `cpu-used` and `svt_params` its settings.
+    #[serde(skip_serializing_if = "search::Encoder::is_svt")]
+    encoder: search::Encoder,
     preset: u8,
     /// SVT-AV1 parameters besides the CRF.
     svt_params: &'a str,
@@ -650,9 +656,20 @@ pub fn optimize(tools: &Tools, input: &Path, out_dir: &Path, may_write: &dyn Fn(
     // The command line has already left out what is out of date; a job from the page has not.
     let saved = o.tuning.as_ref().and_then(|t| t.pick(info.width, info.height));
     let out_of_date = saved.and_then(|c| c.out_of_date(o.target_vmaf));
-    let tuned = saved.filter(|_| out_of_date.is_none());
+    let tuned = saved.filter(|_| out_of_date.is_none() && o.encoder.is_svt());
     let (preset, svt_params) = tuned.map_or((o.preset, o.svt_params.as_str()), |c| (c.preset, c.params.as_str()));
     let enc = EncodeSettings::for_source(&info, preset, svt_params);
+    // libaom's settings stand where SVT-AV1's would in the report and the history line, and
+    // its parameters, which name it, keep its trials and past encodes apart from SVT-AV1's.
+    let aom_params;
+    let (enc, preset, svt_params) = match o.encoder {
+        search::Encoder::Svt => (enc, preset, svt_params),
+        search::Encoder::Aom => {
+            let enc = enc.with_aom();
+            aom_params = enc.full_params();
+            (enc, search::AOM_CPU_USED, aom_params.as_str())
+        }
+    };
     let model = search::vmaf_model(&info);
 
     eprintln!(
@@ -697,7 +714,9 @@ pub fn optimize(tools: &Tools, input: &Path, out_dir: &Path, may_write: &dyn Fn(
     // light level reach the container through the encoder, and scenes are joined from bare
     // streams, which have no place for them: the file would keep them only inside its video,
     // where players that go by the container do not look.
-    let one_pass = if cut.is_some() {
+    let one_pass = if !o.encoder.is_svt() {
+        Some("the libaom encoder is tried in one pass only")
+    } else if cut.is_some() {
         Some("sections removed")
     } else if info.hdr {
         Some("an HDR video joined from scenes would lose its mastering data")
@@ -765,7 +784,7 @@ pub fn optimize(tools: &Tools, input: &Path, out_dir: &Path, may_write: &dyn Fn(
             let again = if mean_only { lasting() } else { pos.clone() };
             let cache = search::TrialCache::open(input, size, &pos, tools.encoder_version(), !o.fresh_search, lift_to, search::full_range(&info));
             let mut lab = search::Lab::new(tools, input, &info, &tmp.path, pos.clone(), vmaf_threads, cache).lifting(lift_to);
-            let params = SearchParams { target_vmaf: o.target_vmaf, min_crf: o.min_crf, max_crf: o.max_crf, start_crf, max_size_ratio, worst_sample: None, landing: search::Landing::SafeSide };
+            let params = SearchParams { target_vmaf: o.target_vmaf, min_crf: o.min_crf, max_crf: o.max_crf, start_crf, max_size_ratio, worst_sample: None, landing: search::Landing::SafeSide, crf_step: enc.encoder.crf_step() };
             // Where the mean is measured and brought to the target afterwards, the answer need
             // not lean toward quality, and can start a little short of what it will end at.
             let first = if repaired_after { SearchParams { target_vmaf: o.target_vmaf - search::AIM_LOW, landing: search::Landing::Nearest, ..params } } else { params };
@@ -1009,6 +1028,7 @@ pub fn optimize(tools: &Tools, input: &Path, out_dir: &Path, may_write: &dyn Fn(
                 min_crf: o.min_crf as f64,
                 max_crf: o.max_crf as f64,
                 may_encode_again: may_encode_again.get(),
+                encoder: enc.encoder,
             };
             if let Some((scores, out_info, summary)) =
                 verify_whole(tools, input, &info, &partial, &streams, cut.as_ref(), &enc, &rules, floor_for(best), o.min_crf, vmaf_threads, &tmp.path, &remux, notes)?
@@ -1232,6 +1252,7 @@ pub fn optimize(tools: &Tools, input: &Path, out_dir: &Path, may_write: &dyn Fn(
         crf: best.crf,
         first_crf,
         video_secs: out_duration,
+        encoder: enc.encoder,
         preset,
         svt_params,
         target_vmaf: o.target_vmaf,
@@ -1289,6 +1310,7 @@ pub fn optimize(tools: &Tools, input: &Path, out_dir: &Path, may_write: &dyn Fn(
         (record.search_secs, record.encode_secs) = (Some(search_secs), Some(encode_secs));
         record.check_secs = repaired.as_ref().map(|r| r.secs);
     }
+    record.encoder = (!enc.encoder.is_svt()).then(|| enc.encoder.name().to_string());
     record.scenes = Some(match o.scenes { Scenes::Off => "off", Scenes::Auto => "auto", Scenes::Always => "always" }.to_string());
     // A cut encoded below the target would teach the size model wrong sizes for it.
     if let Err(e) = if reached { history::append(&record) } else { Ok(()) } {
@@ -2989,7 +3011,7 @@ mod tests {
             container: Container::Mp4, target_vmaf: 93.0, preset: 5, svt_params: search::DEFAULT_PARAMS.into(), tuning: None,
             min_crf: 20, max_crf: 55, samples: None, sample_secs: None, min_savings: 0.15, force: false, overwrite: false, keep_temp: false,
             scenes: Scenes::Off, workers: 1, meta: Default::default(), remove: Vec::new(), audio: Audio::Keep, fresh_search: false,
-            out_dir_must_exist: false,
+            out_dir_must_exist: false, encoder: search::Encoder::Svt,
         }
     }
 
@@ -3727,7 +3749,7 @@ mod tests {
         let sections = Sections::new(&[(10.0, 20.0)], 60.0).unwrap();
         let cut = Cut { sections: &sections, subs: Vec::new(), chapters: None };
         let (a, _) = full_encode_args(
-            Path::new("in.mkv"), &i, &EncodeSettings { preset: 10, pix_fmt_out: "yuv420p10le", params: String::new(), keyint_frames: None }, 30.0, Container::Mkv, Audio::Keep,
+            Path::new("in.mkv"), &i, &EncodeSettings::svt(10, ""), 30.0, Container::Mkv, Audio::Keep,
             &[], &metadata::Resolved::default(), &MetaOptions::default(), Some(&cut), Path::new("out.mkv"), &mut Vec::new(),
         );
         let graph = &a[a.iter().position(|x| x == "-filter_complex").unwrap() + 1];

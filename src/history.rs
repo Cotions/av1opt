@@ -63,6 +63,9 @@ pub struct Record {
     /// it led to, which are timed together (absent: no such check was made).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check_secs: Option<f64>,
+    /// The encoder, where it was not SVT-AV1 (see [`crate::search::Encoder`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoder: Option<String>,
 }
 
 impl Record {
@@ -89,6 +92,7 @@ impl Record {
             version: Some(env!("CARGO_PKG_VERSION").to_string()),
             timing_version: Some(TIMING_VERSION),
             check_secs: None,
+            encoder: None,
         }
     }
 }
@@ -122,9 +126,15 @@ pub fn load() -> Vec<Record> {
 }
 
 /// Read as bytes and line by line: one damaged line costs that line, not the whole history.
+/// Only SVT-AV1's encodes are read: all that reads the history estimates SVT-AV1's CRFs,
+/// sizes and times, which another encoder's say nothing of.
 fn read(path: &Path) -> Vec<Record> {
     let Ok(bytes) = std::fs::read(path) else { return Vec::new() };
-    bytes.split(|b| *b == b'\n').filter_map(|l| serde_json::from_slice::<Record>(l).ok()).filter(|r| r.format <= FORMAT).collect()
+    bytes
+        .split(|b| *b == b'\n')
+        .filter_map(|l| serde_json::from_slice::<Record>(l).ok())
+        .filter(|r| r.format <= FORMAT && r.encoder.is_none())
+        .collect()
 }
 
 #[cfg(test)]
@@ -144,6 +154,17 @@ mod tests {
         let crfs: Vec<_> = read(&path).iter().map(|r| r.crf).collect();
         std::fs::remove_file(&path).unwrap();
         assert_eq!(crfs, [Some(30.0), Some(31.0)]);
+    }
+
+    #[test]
+    fn another_encoders_lines_are_left_out() {
+        let info = MediaInfo { codec: "h264".into(), width: 640, height: 360, fps: 24.0, duration_s: 60.0, ..Default::default() };
+        let svt = Record::new(&info, 1e6, 93.0, 5, "whole", 30.0, "tune=0");
+        let aom = Record { encoder: Some("aom".into()), crf: Some(41.0), ..svt.clone() };
+        let file = format!("{}\n{}\n", serde_json::to_string(&aom).unwrap(), serde_json::to_string(&svt).unwrap());
+        assert!(file.contains("\"encoder\":\"aom\"") && file.matches("encoder").count() == 1, "{file}");
+        let crfs: Vec<_> = read_bytes("encoders", file.as_bytes()).iter().map(|r| r.crf).collect();
+        assert_eq!(crfs, [Some(30.0)]);
     }
 
     fn scratch(name: &str) -> PathBuf {

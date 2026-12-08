@@ -600,7 +600,7 @@ mod tests {
             time: 0, codec: "h264".into(), width: w, height: h, fps: 30.0, duration_s: 60.0,
             source_bitrate: src_bpp * px, output_bitrate: out_bpp * px, target_vmaf: 93.0, preset: 6,
             mode: "whole".into(), crf: None, svt_params: None, search_secs: None, encode_secs: None, scenes: None,
-            version: None, timing_version: None, check_secs: None,
+            version: None, timing_version: None, check_secs: None, encoder: None,
         }
     }
 

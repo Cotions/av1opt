@@ -40,8 +40,78 @@ pub const DEFAULT_PRESET: u8 = 5;
 /// SVT-AV1 parameters used when none are given. SVT-AV1's own default is tune=1 (PSNR).
 pub const DEFAULT_PARAMS: &str = "tune=0";
 
+/// Which AV1 encoder makes the video.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Encoder {
+    /// SVT-AV1 (`libsvtav1`), the encoder av1opt is made for.
+    #[default]
+    Svt,
+    /// libaom (`libaom-av1`) at `cpu-used` [`AOM_CPU_USED`]: a prototype behind a hidden option,
+    /// there to measure whole runs with (issue 1, a "slow, smallest" mode). Measured on clips it
+    /// made files 22% smaller than SVT-AV1 preset 6 at equal VMAF, for twelve times the
+    /// processor time. Scene mode, `--svt-params`, `--tuned` and the estimates are SVT-AV1's.
+    Aom,
+}
+
+impl Encoder {
+    /// The finest step of its CRF: SVT-AV1 takes quarter steps through its own parameters,
+    /// libaom whole numbers only (ffmpeg's `-crf`, 0 to 63).
+    pub fn crf_step(self) -> f64 {
+        match self {
+            Encoder::Svt => 0.25,
+            Encoder::Aom => 1.0,
+        }
+    }
+
+    /// The step of [`Encoder::crf_step`] nearest to `crf`.
+    pub fn nearest(self, crf: f64) -> f64 {
+        match self {
+            Encoder::Svt => nearest_quarter(crf),
+            Encoder::Aom => crf.round(),
+        }
+    }
+
+    /// What a report and a history line call it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Encoder::Svt => "svt",
+            Encoder::Aom => "aom",
+        }
+    }
+
+    /// For leaving SVT-AV1, which reports and history lines have always meant, unsaid.
+    pub fn is_svt(&self) -> bool {
+        *self == Encoder::Svt
+    }
+}
+
+/// libaom's speed: 4 is what was measured against SVT-AV1 (see [`Encoder::Aom`]).
+pub const AOM_CPU_USED: u8 = 4;
+
+/// Frames libaom looks ahead (it holds them, and more of its own, in memory). ffmpeg leaves
+/// it at libaom's own default of 35 for good quality; 48 is what the clips were measured
+/// with.
+const AOM_LAG: u32 = 48;
+
+/// libaom's tiles for a picture of `width` x `height`, as columns x rows. Tiles are parts of a
+/// frame encoded side by side: libaom's row threads work inside each, so without them a
+/// 1080p encode keeps few threads busy. Each costs a little compression at its edges, so
+/// no more than about one column per 1280 pixels of width and one row per 1440 of height:
+/// 2x1 at 1080p, which is what the clips were measured with.
+fn aom_tiles(width: u32, height: u32) -> (u32, u32) {
+    let columns = match width {
+        0..=1280 => 1,
+        1281..=2560 => 2,
+        _ => 4,
+    };
+    (columns, if height > 1440 { 2 } else { 1 })
+}
+
 #[derive(Clone)]
 pub struct EncodeSettings {
+    pub encoder: Encoder,
+    /// The SVT-AV1 preset, or libaom's `cpu-used`.
     pub preset: u8,
     pub pix_fmt_out: &'static str,
     /// SVT-AV1 parameters as `key=value:key=value`, without the CRF.
@@ -49,6 +119,10 @@ pub struct EncodeSettings {
     /// The key frame gap in frames, for a source whose frames do not come at the rate it
     /// declares (see [`keyint_frames`]); `None` leaves [`KEYINT`] to the encoder.
     pub keyint_frames: Option<u32>,
+    /// The frames encoded: their size, and the rate they come at. libaom's tiles go by the
+    /// first, its key frame gap, counted in frames, by the second.
+    pub size: (u32, u32),
+    pub rate: f64,
 }
 
 /// Key frames at most this far apart, unless the parameters set `keyint` themselves.
@@ -79,7 +153,31 @@ impl EncodeSettings {
     /// Settings for encoding `info`'s video: its key frame gap counted as [`keyint_frames`]
     /// says.
     pub fn for_source(info: &MediaInfo, preset: u8, params: &str) -> Self {
-        EncodeSettings { preset, pix_fmt_out: "yuv420p10le", params: params.to_string(), keyint_frames: keyint_frames(info) }
+        EncodeSettings {
+            encoder: Encoder::Svt,
+            preset,
+            pix_fmt_out: "yuv420p10le",
+            params: params.to_string(),
+            keyint_frames: keyint_frames(info),
+            size: (info.width & !1, info.height & !1),
+            rate: cfr_value(info),
+        }
+    }
+
+    /// SVT-AV1 at `preset` with `params`, for frames of no size or rate in particular.
+    pub fn svt(preset: u8, params: &str) -> Self {
+        EncodeSettings { encoder: Encoder::Svt, preset, pix_fmt_out: "yuv420p10le", params: params.to_string(), keyint_frames: None, size: (0, 0), rate: 0.0 }
+    }
+
+    /// The same frames encoded by libaom at [`AOM_CPU_USED`].
+    pub fn with_aom(self) -> Self {
+        EncodeSettings { encoder: Encoder::Aom, preset: AOM_CPU_USED, params: String::new(), ..self }
+    }
+
+    /// libaom's key frame gap in frames: [`KEYINT`] at the rate the frames come at, as
+    /// [`keyint_frames`] counts it where that is not the declared one.
+    fn aom_keyint(&self) -> u32 {
+        self.keyint_frames.unwrap_or_else(|| if self.rate > 0.0 { (KEYINT_SECS * self.rate).round().max(1.0) as u32 } else { 240 })
     }
 
     /// The parameters the encoder is given besides the CRF: the set in use and what is added
@@ -89,6 +187,10 @@ impl EncodeSettings {
     /// one of them, with VMAF NEG and SSIMULACRA2 saying the same and XPSNR seeing no
     /// difference, for 0.5% more encoding time.
     pub fn full_params(&self) -> String {
+        if self.encoder == Encoder::Aom {
+            let (columns, rows) = aom_tiles(self.size.0, self.size.1);
+            return format!("encoder=libaom-av1:cpu-used={}:row-mt=1:tiles={columns}x{rows}:lag-in-frames={AOM_LAG}:keyint={}:enable-fwd-kf=0", self.preset, self.aom_keyint());
+        }
         let sets = |key: &str| self.params.split(':').any(|p| p.split_once('=').is_some_and(|(k, _)| k.trim() == key));
         let own = (!self.params.is_empty()).then(|| self.params.clone());
         let keyint = self.keyint_frames.map_or(KEYINT.to_string(), |n| n.to_string());
@@ -101,11 +203,42 @@ impl EncodeSettings {
     /// also sets `aq-mode` back to 2, so an `aq-mode` written before it would be dropped
     /// without a word.
     pub fn video_args(&self, crf: f64) -> Vec<String> {
+        if self.encoder == Encoder::Aom {
+            return self.aom_args(crf);
+        }
         let params = format!("crf={}:{}", quarter(crf), self.full_params());
         // Stream specifiers keep these off copied cover-art streams.
         ["-c:v:0", "libsvtav1", "-preset:v:0", &self.preset.to_string(), "-pix_fmt:v:0", self.pix_fmt_out, "-svtav1-params:v:0", &params]
             .map(String::from)
             .to_vec()
+    }
+}
+
+impl EncodeSettings {
+    /// libaom's arguments for `crf` (rounded down to a whole number).
+    ///
+    /// The repairs put GOPs encoded again in place of others (see `crate::repair`), which
+    /// needs every GOP closed, of one length, and begun with a sequence header. libaom gives
+    /// that with `-g` and `-keyint_min` alike (ffmpeg then sets libaom's least key frame gap
+    /// to its greatest, which turns off key frames at scene changes): on a generated clip of
+    /// three scenes, 192 frames with a cut at frame 60, key frames came at 0, 48, 96 and 144,
+    /// each a shown KEY_FRAME (no intra-only frame, no hidden key frame shown later) behind a
+    /// sequence header of its own, the same bytes each time. With `-g 48` alone they came at
+    /// 0, 48, 60, 108 and 156. Forward key frames (`enable-fwd-kf`, a key frame coded ahead of
+    /// the frames before it, which those then refer to) are libaom's own default off, and
+    /// held off here. The test of the join is `repair`'s
+    /// `libaom_gops_are_closed_and_put_in_place_of_others_decode_as_one_stream`.
+    fn aom_args(&self, crf: f64) -> Vec<String> {
+        let (columns, rows) = aom_tiles(self.size.0, self.size.1);
+        let keyint = self.aom_keyint().to_string();
+        [
+            "-c:v:0", "libaom-av1", "-cpu-used:v:0", &self.preset.to_string(), "-row-mt:v:0", "1",
+            "-tiles:v:0", &format!("{columns}x{rows}"), "-lag-in-frames:v:0", &AOM_LAG.to_string(),
+            "-g:v:0", &keyint, "-keyint_min:v:0", &keyint, "-aom-params:v:0", "enable-fwd-kf=0",
+            "-pix_fmt:v:0", self.pix_fmt_out, "-crf:v:0", &(crf.floor().max(0.0) as u32).to_string(), "-b:v:0", "0",
+        ]
+        .map(String::from)
+        .to_vec()
     }
 }
 
@@ -134,7 +267,7 @@ pub fn parse_params(s: &str) -> Result<String> {
 /// Tries `params` on a few generated frames: ffmpeg only warns about names SVT-AV1 doesn't
 /// know and carries on without them, which would quietly encode with other settings.
 pub fn check_params(tools: &Tools, preset: u8, params: &str) -> Result<()> {
-    let enc = EncodeSettings { preset: preset.max(8), pix_fmt_out: "yuv420p10le", params: params.to_string(), keyint_frames: None };
+    let enc = EncodeSettings::svt(preset.max(8), params);
     let mut args: Vec<String> = ["-v", "warning", "-f", "lavfi", "-i", "testsrc2=s=256x144:r=24:d=0.5"].map(String::from).to_vec();
     args.extend(enc.video_args(35.0));
     args.extend(["-f", "null", "-"].map(String::from));
@@ -782,8 +915,10 @@ pub struct SearchParams {
     pub max_size_ratio: Option<f64>,
     /// VMAF the worst sample has to reach as well (None: only the mean counts).
     pub worst_sample: Option<f64>,
-    /// Which way the answer is rounded to a quarter step.
+    /// Which way the answer is rounded to a step of the CRF.
     pub landing: Landing,
+    /// The finest step of the encoder's CRF (see [`Encoder::crf_step`]).
+    pub crf_step: f64,
 }
 
 /// How the search settles on a quarter-step CRF between its measurements.
@@ -799,10 +934,11 @@ pub enum Landing {
 }
 
 impl Landing {
-    fn round(self, crf: f64) -> f64 {
+    /// `crf` on the grid of steps of `step` (a quarter, or a whole CRF).
+    fn round(self, crf: f64, step: f64) -> f64 {
         match self {
-            Landing::SafeSide => quarter(crf),
-            Landing::Nearest => nearest_quarter(crf),
+            Landing::SafeSide => (crf / step).floor() * step,
+            Landing::Nearest => (crf / step).round() * step,
         }
     }
 }
@@ -946,7 +1082,7 @@ enum Step {
     Done(Option<Crossing>),
 }
 
-fn next_step(tried: &BTreeMap<u8, f64>, min: u8, max: u8, target: f64, landing: Landing) -> Step {
+fn next_step(tried: &BTreeMap<u8, f64>, min: u8, max: u8, target: f64, landing: Landing, step: f64) -> Step {
     // The highest passing CRF, and the lowest failing one above it (a failing score below a
     // passing one is noise).
     let pass = tried.iter().rev().find(|(_, v)| **v >= target).map(|(c, v)| (*c, *v));
@@ -956,7 +1092,7 @@ fn next_step(tried: &BTreeMap<u8, f64>, min: u8, max: u8, target: f64, landing: 
             let (lo, hi) = (p as f64, f as f64);
             let x = lo + (vp - target) / (vp - vf) * (hi - lo);
             if f - p <= 1 || (x - lo) * (hi - x) <= MAX_REACH {
-                return Step::Done(Some(Crossing { crf: landing.round(x).clamp(lo, hi - 0.25), from: (p, f) }));
+                return Step::Done(Some(Crossing { crf: landing.round(x, step).clamp(lo, hi - step), from: (p, f) }));
             }
             Step::Try((x.round() as u8).clamp(p + 1, f - 1))
         }
@@ -970,7 +1106,7 @@ fn next_step(tried: &BTreeMap<u8, f64>, min: u8, max: u8, target: f64, landing: 
             let reach = (x - p as f64) * (x - b as f64);
             if reach <= MAX_REACH && x <= max as f64 {
                 let safe = x - CURVATURE * reach / (2.0 * slope);
-                return Step::Done(Some(Crossing { crf: landing.round(safe).max(p as f64), from: (b, p) }));
+                return Step::Done(Some(Crossing { crf: landing.round(safe, step).max(p as f64), from: (b, p) }));
             }
             Step::Try((x.round() as u8).clamp(p + 1, max))
         }
@@ -983,7 +1119,7 @@ fn next_step(tried: &BTreeMap<u8, f64>, min: u8, max: u8, target: f64, landing: 
             let x = f as f64 - (target - vf) / slope;
             let reach = (f as f64 - x) * (b as f64 - x);
             // (Never the failing CRF itself, which rounding to the nearest step could give.)
-            let safe = landing.round(x - CURVATURE * reach / (2.0 * slope)).min(f as f64 - 0.25);
+            let safe = landing.round(x - CURVATURE * reach / (2.0 * slope), step).min(f as f64 - step);
             if reach <= MAX_REACH && safe >= min as f64 {
                 if reach > MAX_UNMEASURED_REACH {
                     return Step::Try((safe.round() as u8).clamp(min, f - 1));
@@ -1013,6 +1149,7 @@ fn find_crossing_landing(
     max: u8,
     target: f64,
     landing: Landing,
+    step: f64,
     mut eval: impl FnMut(u8) -> Result<f64>,
 ) -> Result<(Option<Crossing>, Scores)> {
     if min > max {
@@ -1031,12 +1168,12 @@ fn find_crossing_landing(
         (None, Some(f)) => start < f,
         (None, None) => true,
     };
-    let mut next = if guess_first { Step::Try(start) } else { next_step(&tried, min, max, target, landing) };
+    let mut next = if guess_first { Step::Try(start) } else { next_step(&tried, min, max, target, landing, step) };
     loop {
         let found = match next {
             Step::Try(c) if !tried.contains_key(&c) => {
                 tried.insert(c, eval(c)?);
-                next = next_step(&tried, min, max, target, landing);
+                next = next_step(&tried, min, max, target, landing, step);
                 continue;
             }
             // Scores that don't fall with the CRF could send the search back to a CRF it
@@ -1082,7 +1219,7 @@ pub fn search(lab: &mut Lab, enc: &EncodeSettings, p: &SearchParams) -> Result<(
     let known: Vec<(u8, f64)> = trials.iter().map(|(c, t)| (*c, p.score(t))).collect();
     let found = match trials.values().find(|t| too_large(t, &trials)) {
         Some(_) => Err(TooLarge.into()),
-        None => find_crossing_landing(&known, p.start_crf, p.min_crf, p.max_crf, p.target_vmaf, p.landing, |crf| {
+        None => find_crossing_landing(&known, p.start_crf, p.min_crf, p.max_crf, p.target_vmaf, p.landing, p.crf_step, |crf| {
             let (t, known) = lab.trial(enc, crf as f64)?;
             show(&t, known, &mut lab.shown);
             trials.insert(crf, t);
@@ -1286,7 +1423,7 @@ mod tests {
 
     /// The search as encodes nothing corrects afterwards have it.
     fn find_crossing(known: &[(u8, f64)], start: u8, min: u8, max: u8, target: f64, eval: impl FnMut(u8) -> Result<f64>) -> Result<(Option<Crossing>, Scores)> {
-        find_crossing_landing(known, start, min, max, target, Landing::SafeSide, eval)
+        find_crossing_landing(known, start, min, max, target, Landing::SafeSide, 0.25, eval)
     }
 
     #[test]
@@ -1587,7 +1724,7 @@ mod tests {
         assert!((lifted_mean(&scores, None) - 91.5).abs() < 1e-9);
         // The worst of them still holds the CRF down, through the search's score.
         let trial = Trial { crf: 34.0, mean_vmaf: mean, min_vmaf: worst, size_ratio: 0.3 };
-        let p = SearchParams { target_vmaf: 93.0, min_crf: 20, max_crf: 55, start_crf: 30, max_size_ratio: None, worst_sample: Some(91.0), landing: Landing::SafeSide };
+        let p = SearchParams { target_vmaf: 93.0, min_crf: 20, max_crf: 55, start_crf: 30, max_size_ratio: None, worst_sample: Some(91.0), landing: Landing::SafeSide, crf_step: 0.25 };
         assert_eq!(p.score(&trial), 88.0);
         assert_eq!(p.score(&Trial { min_vmaf: 92.0, ..trial }), 94.0);
         // Without such samples every score counts, and so it does with none left to count.
@@ -1603,7 +1740,7 @@ mod tests {
     fn the_worst_sample_can_hold_the_crf_down() {
         // Mean 93 at CRF 40; the worst sample is 7 below the mean there and gains 0.9 a step.
         let trial = |crf: u8| Trial { crf: crf as f64, mean_vmaf: 93.0 + (40.0 - crf as f64) * 0.45, min_vmaf: 86.0 + (40.0 - crf as f64) * 0.9, size_ratio: 0.1 };
-        let p = |worst_sample| SearchParams { target_vmaf: 93.0, min_crf: 20, max_crf: 55, start_crf: 41, max_size_ratio: None, worst_sample, landing: Landing::SafeSide };
+        let p = |worst_sample| SearchParams { target_vmaf: 93.0, min_crf: 20, max_crf: 55, start_crf: 41, max_size_ratio: None, worst_sample, landing: Landing::SafeSide, crf_step: 0.25 };
         let find = |p: &SearchParams| find_crossing(&[], p.start_crf, p.min_crf, p.max_crf, p.target_vmaf, |c| Ok(p.score(&trial(c)))).unwrap().0.unwrap().crf;
         assert_eq!(find(&p(None)), 40.0);
         // 89 for the worst sample is reached at CRF 36.67: a quarter step on the safe side.
@@ -1660,7 +1797,7 @@ mod tests {
         std::fs::write(&video, b"12345").unwrap();
         let store = dir.join("trials-v2.jsonl");
         let clips = [(10.0, 8.0), (50.0, 8.0)];
-        let enc = EncodeSettings { preset: 6, pix_fmt_out: "yuv420p10le", params: "tune=0".into(), keyint_frames: None };
+        let enc = EncodeSettings::svt(6, "tune=0");
         let open = |clips: &[(f64, f64)], encoder: &str, reuse: bool| TrialCache::open_at(store.clone(), &video, 5, clips, encoder, reuse);
 
         let mut c = open(&clips, "ffmpeg 1", true);
@@ -1718,7 +1855,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let (video, store) = (dir.join("v.mkv"), dir.join("t.jsonl"));
         std::fs::write(&video, b"12345").unwrap();
-        let enc = EncodeSettings { preset: 6, pix_fmt_out: "yuv420p10le", params: "tune=0".into(), keyint_frames: None };
+        let enc = EncodeSettings::svt(6, "tune=0");
         let clips = [(1.0, 1.0)];
         let open = || TrialCache::open_at(store.clone(), &video, 5, &clips, "ffmpeg 1", true);
         let mut c = open();
@@ -1764,7 +1901,7 @@ mod tests {
         for bad in ["tune", "crf=30", "tune=0:tune=1", "a=b c", "x='1'", "=1", "preset=4", "tune=0,enable-qm=1"] {
             assert!(parse_params(bad).is_err(), "{bad}");
         }
-        let enc = |params: &str| EncodeSettings { preset: 6, pix_fmt_out: "yuv420p10le", params: params.into(), keyint_frames: None };
+        let enc = |params: &str| EncodeSettings::svt(6, params);
         assert_eq!(enc("tune=0").video_args(35.3).last().unwrap(), "crf=35.25:tune=0:keyint=10s:enable-qm=1");
         // What the user's own parameters name is left alone.
         assert_eq!(enc("tune=0:keyint=5s").video_args(35.0).last().unwrap(), "crf=35:tune=0:keyint=5s:enable-qm=1");
@@ -2062,7 +2199,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let video = dir.join("v.mkv");
         std::fs::write(&video, b"12345").unwrap();
-        let enc = EncodeSettings { preset: 6, pix_fmt_out: "yuv420p10le", params: "tune=0".into(), keyint_frames: None };
+        let enc = EncodeSettings::svt(6, "tune=0");
         let clips = [(1.0, 1.0)];
         // Opened as a run opens it, in this test's folder.
         let open = |lift_to, full_range| TrialCache::open_in(&dir, &video, 5, &clips, "ffmpeg 1", true, lift_to, full_range);
@@ -2140,7 +2277,7 @@ mod tests {
         let mut below = 0;
         for i in 1..60 {
             let target = f(hi as f64) + (f(lo as f64) - f(hi as f64)) * i as f64 / 60.0;
-            let Step::Done(Some(c)) = next_step(&tried, 20, 55, target, Landing::Nearest) else { panic!("target {target}: not settled") };
+            let Step::Done(Some(c)) = next_step(&tried, 20, 55, target, Landing::Nearest, 0.25) else { panic!("target {target}: not settled") };
             let want = crossing(target);
             assert!(c.crf >= lo as f64 && c.crf <= hi as f64 - 0.25, "target {target}: {c:?}");
             assert_eq!(c.crf * 4.0, (c.crf * 4.0).round(), "{c:?}");
@@ -2157,7 +2294,7 @@ mod tests {
     fn a_crossing_is_never_settled_on_a_crf_that_failed() {
         // Both trials fail, and the first only just: the crossing rounds to it.
         let tried: BTreeMap<u8, f64> = [(30, 92.99), (32, 92.0)].into();
-        let Step::Done(Some(c)) = next_step(&tried, 20, 55, 93.0, Landing::Nearest) else { panic!("not settled") };
+        let Step::Done(Some(c)) = next_step(&tried, 20, 55, 93.0, Landing::Nearest, 0.25) else { panic!("not settled") };
         assert_eq!(c.crf, 29.75);
     }
 
@@ -2180,7 +2317,65 @@ mod tests {
         assert!(tried.iter().any(|t| t.1 >= 93.0), "no passing trial: {tried:?}");
         // Close by, the answer is still taken from the two failing trials: nothing to gain.
         let tried: BTreeMap<u8, f64> = [(36, 92.9), (37, 92.4)].into();
-        assert!(matches!(next_step(&tried, 20, 55, 93.0, Landing::SafeSide), Step::Done(Some(_))));
+        assert!(matches!(next_step(&tried, 20, 55, 93.0, Landing::SafeSide, 0.25), Step::Done(Some(_))));
+    }
+
+    #[test]
+    fn a_search_on_libaoms_whole_numbers_lands_on_whole_numbers() {
+        for landing in [Landing::SafeSide, Landing::Nearest] {
+            for curve in &MEASURED {
+                let f = measured(curve);
+                for target in (0..=20).map(|i| 89.0 + i as f64 * 0.4) {
+                    let Some(want) = crossing(22, 46, target, f) else { continue };
+                    if !(23.0..=45.0).contains(&want) {
+                        continue;
+                    }
+                    let (got, tried) = find_crossing_landing(&[], START_CRF, 22, 46, target, landing, 1.0, |c| Ok(f(c))).unwrap();
+                    let got = got.expect("reachable").crf;
+                    assert_eq!(got.fract(), 0.0, "{landing:?} {target}: {got} {tried:?}");
+                    // Each answer within a step and a half of the crossing (the quarter-step
+                    // search's answers miss it by up to about one).
+                    assert!((got - want).abs() <= 1.5, "{landing:?} {target}: {got} against {want:.2}, {tried:?}");
+                }
+            }
+        }
+        // Between two neighbouring whole numbers there is no step to land on but the passing one.
+        let tried: BTreeMap<u8, f64> = [(36, 93.4), (37, 92.4)].into();
+        for landing in [Landing::SafeSide, Landing::Nearest] {
+            assert!(matches!(next_step(&tried, 20, 55, 93.0, landing, 1.0), Step::Done(Some(c)) if c.crf == 36.0));
+        }
+        assert_eq!((Encoder::Aom.nearest(35.5), Encoder::Aom.nearest(35.4), Encoder::Svt.nearest(35.4)), (36.0, 35.0, 35.5));
+        assert_eq!((Encoder::Aom.crf_step(), Encoder::Svt.crf_step()), (1.0, 0.25));
+    }
+
+    #[test]
+    fn libaom_is_given_closed_gops_of_the_key_frame_gap_and_tiles_by_size() {
+        let info = |width, height, fps| MediaInfo { width, height, fps, duration_s: 60.0, ..Default::default() };
+        let args = |enc: &EncodeSettings, crf| enc.video_args(crf).join(" ");
+        let hd = EncodeSettings::for_source(&info(1920, 1080, 24.0), 5, DEFAULT_PARAMS).with_aom();
+        assert_eq!(
+            args(&hd, 35.75),
+            "-c:v:0 libaom-av1 -cpu-used:v:0 4 -row-mt:v:0 1 -tiles:v:0 2x1 -lag-in-frames:v:0 48 -g:v:0 240 -keyint_min:v:0 240 \
+             -aom-params:v:0 enable-fwd-kf=0 -pix_fmt:v:0 yuv420p10le -crf:v:0 35 -b:v:0 0"
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        assert_eq!(hd.full_params(), "encoder=libaom-av1:cpu-used=4:row-mt=1:tiles=2x1:lag-in-frames=48:keyint=240:enable-fwd-kf=0");
+        // SVT-AV1's parameters and preset are left behind, and the two never share a key.
+        let svt = EncodeSettings::for_source(&info(1920, 1080, 24.0), 5, DEFAULT_PARAMS);
+        assert!(!args(&hd, 35.0).contains("tune") && args(&svt, 35.0).contains("libsvtav1"));
+        assert_ne!(svt.full_params(), hd.full_params());
+        // The gap is ten seconds at the frames' rate, or what a source of unequal frame times counts.
+        let pal = EncodeSettings::for_source(&info(1280, 720, 25.0), 5, DEFAULT_PARAMS).with_aom();
+        assert!(args(&pal, 30.0).contains("-tiles:v:0 1x1 -lag-in-frames:v:0 48 -g:v:0 250 -keyint_min:v:0 250 "), "{}", args(&pal, 30.0));
+        let counted = EncodeSettings { keyint_frames: Some(300), ..pal.clone() };
+        assert!(args(&counted, 30.0).contains("-g:v:0 300 -keyint_min:v:0 300 "));
+        let uhd = EncodeSettings::for_source(&info(3840, 2160, 60.0), 5, DEFAULT_PARAMS).with_aom();
+        assert!(args(&uhd, 30.0).contains("-tiles:v:0 4x2 ") && args(&uhd, 30.0).contains("-g:v:0 600 "));
+        assert_eq!(aom_tiles(2560, 1440), (2, 1));
+        // Whole numbers only, never below libaom's lowest.
+        assert!(args(&hd, 0.5).contains("-crf:v:0 0 ") && args(&hd, 63.0).contains("-crf:v:0 63 "));
     }
 
     /// Mean of what `one` gives for each target and start on the measured curves, the way the
@@ -2196,7 +2391,7 @@ mod tests {
                 }
                 let near = (-3..=3).map(|d| (want.round() as i32 + d).clamp(22, 46) as u8);
                 for start in std::iter::once(START_CRF).chain(near) {
-                    let (got, tried) = find_crossing_landing(&[], start, 22, 46, target, landing, |c| Ok(f(c))).unwrap();
+                    let (got, tried) = find_crossing_landing(&[], start, 22, 46, target, landing, 0.25, |c| Ok(f(c))).unwrap();
                     let got = got.expect("reachable").crf;
                     let lo = got.floor() as u8;
                     let score = if lo >= 46 { f(46) } else { f(lo) + (f(lo + 1) - f(lo)) * (got - lo as f64) };

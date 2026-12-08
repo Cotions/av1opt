@@ -111,6 +111,7 @@ impl JobOptions {
                 Some(p) => crate::search::parse_params(p)?,
                 None => crate::search::DEFAULT_PARAMS.to_string(),
             },
+            encoder: crate::search::Encoder::Svt,
             tuning: if self.tuned { Some(crate::tuning::Tuning::load()?) } else { None },
             min_crf: 20,
             max_crf: 55,

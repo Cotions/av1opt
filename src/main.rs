@@ -389,6 +389,10 @@ enum Cmd {
         /// same file, sample clips, settings and ffmpeg build is reused.
         #[arg(long)]
         fresh_search: bool,
+        /// The encoder. Hidden: `aom` is a prototype that makes the search's trials, the
+        /// encode and its repairs with libaom, to measure whole runs by (docs/encode.md).
+        #[arg(long, value_enum, default_value_t, hide = true)]
+        encoder: search::Encoder,
         /// Sound tracks: keep copies AAC, Opus and MP3 untouched (other formats become Opus);
         /// shrink also re-encodes tracks far above what Opus needs (stereo above 144 kbps
         /// becomes Opus at 96 kbps).
@@ -760,7 +764,7 @@ fn run_command(command: Cmd) -> Result<()> {
         Cmd::Encode {
             inputs, out_dir, container, target_vmaf, preset, svt_params, tuned, min_crf, max_crf, samples, sample_secs,
             min_savings, force, overwrite, retry_skipped, keep_temp, allow_zfs, ffmpeg, ffprobe, scenes, workers, memory_limit, nice,
-            strip_metadata, keep_dates, meta_preset, meta, no_info_json, remove, audio, fresh_search, order,
+            strip_metadata, keep_dates, meta_preset, meta, no_info_json, remove, audio, fresh_search, order, encoder,
         } => {
             if let Some(why) = scenes_value_taken_for_input(&inputs) {
                 Cli::command().error(clap::error::ErrorKind::ValueValidation, why).exit();
@@ -777,6 +781,14 @@ fn run_command(command: Cmd) -> Result<()> {
             }
             if let Some(p) = tools::Capabilities::probe(&ffmpeg, &ffprobe).problem(&ffmpeg, &ffprobe) {
                 anyhow::bail!("{p} (--ffmpeg / AV1OPT_FFMPEG, --ffprobe / AV1OPT_FFPROBE)");
+            }
+            if encoder == search::Encoder::Aom {
+                if let Some(flag) = aom_leaves_aside(tuned, scenes, &svt_params) {
+                    anyhow::bail!("--encoder aom encodes in one pass with libaom's own settings; {flag} is for SVT-AV1");
+                }
+                if !tools::has_encoder(&ffmpeg, "libaom-av1") {
+                    anyhow::bail!("{ffmpeg} lacks the libaom-av1 encoder that --encoder aom uses");
+                }
             }
             fsguard::ensure_writable_location(&out_dir, allow_zfs)?;
             // SAFETY: plain syscall on our own process; children inherit the priority.
@@ -807,6 +819,7 @@ fn run_command(command: Cmd) -> Result<()> {
                 out_dir_must_exist: false,
                 container, target_vmaf, preset, svt_params, tuning, min_crf, max_crf, samples: samples.map(|n| n as usize), sample_secs,
                 min_savings, force, overwrite, keep_temp, scenes, workers: workers.into(), meta, remove, audio, fresh_search,
+                encoder,
             };
             let (mut jobs, unread_folders) = batch::expand_telling_unread(&inputs, &out_dir, is_video);
             if jobs.is_empty() {
@@ -887,6 +900,20 @@ fn run_command(command: Cmd) -> Result<()> {
             unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, nice) };
             ui::run(ui::Config { port, open: !no_open, ffmpeg, ffprobe, memory_limit, jobs })
         }
+    }
+}
+
+/// The SVT-AV1 option asked for alongside `--encoder aom`, if one was: libaom has no presets
+/// or parameters of SVT-AV1's to take, no benchmark picks, and is encoded in one pass.
+fn aom_leaves_aside(tuned: bool, scenes: encode::Scenes, svt_params: &str) -> Option<&'static str> {
+    if tuned {
+        Some("--tuned")
+    } else if scenes != encode::Scenes::Off {
+        Some("--scenes")
+    } else if svt_params != search::DEFAULT_PARAMS {
+        Some("--svt-params")
+    } else {
+        None
     }
 }
 
@@ -1116,6 +1143,21 @@ mod tests {
             assert!(said.contains("--min-crf") && said.contains("1..=63"), "{said}");
         }
         assert!(refusal(&format!("{curve} --preset=14")).contains("--preset"));
+    }
+
+    #[test]
+    fn the_libaom_encoder_is_a_hidden_option_that_leaves_svt_options_aside() {
+        let encode = "av1opt encode v.mkv -o o";
+        assert_eq!(refusal(&format!("{encode} --encoder aom")), "");
+        assert_eq!(refusal(&format!("{encode} --encoder svt")), "");
+        assert!(refusal(&format!("{encode} --encoder x264")).contains("--encoder"));
+        let help = Cli::try_parse_from(["av1opt", "encode", "--help"]).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(help.contains("--fresh-search") && !help.contains("--encoder"), "{help}");
+        let off = encode::Scenes::Off;
+        assert_eq!(aom_leaves_aside(false, off, search::DEFAULT_PARAMS), None);
+        assert_eq!(aom_leaves_aside(true, off, search::DEFAULT_PARAMS), Some("--tuned"));
+        assert_eq!(aom_leaves_aside(false, encode::Scenes::Auto, search::DEFAULT_PARAMS), Some("--scenes"));
+        assert_eq!(aom_leaves_aside(false, off, "tune=0:enable-qm=0"), Some("--svt-params"));
     }
 
     #[test]

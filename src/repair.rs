@@ -427,18 +427,31 @@ struct Goal {
     wrecked: bool,
     /// The first try is at the CRF the stretch stands at.
     same_first: bool,
+    /// The finest step of the encoder's CRF: tries land on its grid.
+    step: f64,
 }
 
 impl Goal {
     /// Holding `floor` in the lowest window over the stretch.
     fn holding(floor: f64) -> Goal {
         let aim = floor + AIM_MARGIN;
-        Goal { line: floor, holds_from: floor + ACCEPT, aim, too_much: aim + OVERSHOOT, least_step: 1.0, by_mean: false, wrecked: false, same_first: false }
+        Goal { line: floor, holds_from: floor + ACCEPT, aim, too_much: aim + OVERSHOOT, least_step: 1.0, by_mean: false, wrecked: false, same_first: false, step: 0.25 }
     }
 
     /// Bringing the stretch's own mean to `level`, and no further than that needs.
     fn mean(level: f64) -> Goal {
-        Goal { line: level, holds_from: level - LANDING_SHORT, aim: level, too_much: level + LANDING_OVER, least_step: 0.25, by_mean: true, wrecked: false, same_first: false }
+        Goal { line: level, holds_from: level - LANDING_SHORT, aim: level, too_much: level + LANDING_OVER, least_step: 0.25, by_mean: true, wrecked: false, same_first: false, step: 0.25 }
+    }
+
+    /// The same goal for an encoder whose CRF goes in steps of `step` (see
+    /// [`search::Encoder::crf_step`]): no try is less than a step from another.
+    fn on_grid(self, step: f64) -> Goal {
+        Goal { step, least_step: self.least_step.max(step), ..self }
+    }
+
+    /// `crf` rounded down to the grid.
+    fn floor(&self, crf: f64) -> f64 {
+        (crf / self.step).floor() * self.step
     }
 }
 
@@ -473,15 +486,17 @@ fn next_try(known: &[(f64, f64)], goal: Goal, lo: f64) -> (Option<f64>, bool) {
             return (None, true);
         }
         let slope = above.map_or(SLOPE, slope_to);
-        let next = search::quarter(crf - ((goal.aim - vmaf) / slope).max(goal.least_step)).max(lo);
+        let next = goal.floor(crf - ((goal.aim - vmaf) / slope).max(goal.least_step)).max(lo);
         ((next < crf).then_some(next), false)
     } else if vmaf > goal.too_much {
         // More than asked for: higher, toward the nearest higher CRF that fell short.
         let Some(a) = known.iter().copied().filter(|k| k.0 > crf && k.1 < goal.aim).min_by(|a, b| a.0.total_cmp(&b.0)) else { return (None, false) };
-        if a.0 - crf < 1.0 {
+        // Half a CRF from either, or a whole step where the CRF has no halves.
+        let apart = goal.step.max(0.5);
+        if a.0 - crf < 2.0 * apart {
             return (None, false);
         }
-        let next = search::quarter(crf + (vmaf - goal.aim) / slope_to(a)).clamp(crf + 0.5, a.0 - 0.5);
+        let next = goal.floor(crf + (vmaf - goal.aim) / slope_to(a)).clamp(crf + apart, a.0 - apart);
         (Some(next), false)
     } else {
         (None, false)
@@ -1006,6 +1021,8 @@ pub struct MeanRules {
     pub max_crf: f64,
     /// False once the video has been encoded a second time: it is not done a third.
     pub may_encode_again: bool,
+    /// The encoder, whose CRF steps the CRF of a further encode goes in.
+    pub encoder: search::Encoder,
 }
 
 /// The CRF to encode the whole video at once more, if the plan calls for that: its mean would
@@ -1016,7 +1033,7 @@ pub struct MeanRules {
 /// it repaired, was foretold 94.33 and after three CRF steps up 94.22).
 pub fn encode_again_at(plan: &MeanPlan, rules: &MeanRules) -> Option<f64> {
     let over = plan.mean - rules.target;
-    let moved = search::nearest_quarter(rules.crf + over / rules.slope).clamp(rules.min_crf, rules.max_crf);
+    let moved = rules.encoder.nearest(rules.crf + over / rules.slope).clamp(rules.min_crf, rules.max_crf);
     let called_for = if over > 0.0 { over > MOST_OVER && plan.secs <= MOST_TOPPED_UP * plan.length } else { over < 0.0 && !plan.top_up.as_ref().is_some_and(|t| t.reaches) };
     (called_for && rules.may_encode_again && moved != rules.crf).then_some(moved)
 }
@@ -1355,6 +1372,7 @@ fn fix(c: &Ctx, goal: Goal, times: &Times, secs: &[f64], all: &[(usize, f64)], r
         scores: Vec<(usize, f64)>,
     }
     let at = hms(secs[run.start]);
+    let goal = goal.on_grid(c.enc.encoder.crf_step());
     let lo = lowest_try(c.crf, c.min_crf);
     let counted = |lowest: f64, far: usize| counted_with(lowest, far, goal.line);
     let stood = now;
@@ -1676,7 +1694,7 @@ mod tests {
         std::fs::File::create(&output).unwrap().set_len(1_000_000_000).unwrap();
         crate::encode::FREE_IN_TESTS.set(Some(1_500_000_000));
         let tools = Tools::new("false".into(), "false".into(), None);
-        let (info, enc) = (MediaInfo::default(), EncodeSettings { preset: 8, pix_fmt_out: "yuv420p10le", params: String::new(), keyint_frames: None });
+        let (info, enc) = (MediaInfo::default(), EncodeSettings::svt(8, ""));
         let c = Ctx { tools: &tools, input: &dir.join("in.mkv"), info: &info, enc: &enc, crf: 30.0, floor: 90.0, target: 70.0, min_crf: 20, threads: 1, dir: &dir, cut: None };
         let survey = Survey { scores: scored(300, |_| 70.0), times: Times { pts: (0..300).collect(), tb: (1, 30) }, gops: vec![0] };
         let why = repair(&c, &output, &survey).err().expect("no room").to_string();
@@ -2106,7 +2124,7 @@ mod tests {
 
     #[test]
     fn the_whole_video_is_encoded_again_only_where_stretches_will_not_do() {
-        let rules = MeanRules { target: 93.0, slope: 0.5, crf: 38.0, min_crf: 20.0, max_crf: 55.0, may_encode_again: true };
+        let rules = MeanRules { target: 93.0, slope: 0.5, crf: 38.0, min_crf: 20.0, max_crf: 55.0, may_encode_again: true, encoder: search::Encoder::Svt };
         // On target after the repairs, or above by less than a second encode is worth: nothing more.
         assert_eq!(encode_again_at(&plan(93.1, 100.0, None), &rules), None);
         assert_eq!(encode_again_at(&plan(93.4, 100.0, None), &rules), None);

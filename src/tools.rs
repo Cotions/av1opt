@@ -542,6 +542,12 @@ impl Tools {
         };
         // SVT-AV1 prints its config banner to stderr on every run; errors only. No running
         // statistics either: they are writes, and would look like work to the watchdog.
+        // One malloc arena: SVT-AV1's threads each grow glibc arenas of their own, and a whole
+        // 1080p encode passed 5 GB with them; with one it stayed under 3 GB, the same bytes in
+        // the same time (measured 2026-12-08). A value the user set is kept.
+        if std::env::var_os("MALLOC_ARENA_MAX").is_none() {
+            c.env("MALLOC_ARENA_MAX", "1");
+        }
         c.env("SVT_LOG", "1").arg("-hide_banner").arg("-nostdin").arg("-nostats").args(first).args(args);
         die_with_parent(&mut c);
         c
@@ -1039,6 +1045,19 @@ mod tests {
         let c = tools.command_for(&[], &[]);
         assert_eq!(c.get_program(), "systemd-run");
         c.get_args().filter_map(|a| a.to_str()?.strip_prefix("MemoryMax=")).collect()
+    }
+
+    #[test]
+    fn ffmpeg_runs_with_one_malloc_arena_capped_or_not() {
+        let free = Tools::new("ffmpeg".into(), "ffprobe".into(), None);
+        for c in [free.command_for(&[], &[]), capped("4G", "2G").command_for(&[], &[])] {
+            let arenas = c.get_envs().find(|(k, _)| *k == "MALLOC_ARENA_MAX").and_then(|(_, v)| v);
+            if std::env::var_os("MALLOC_ARENA_MAX").is_none() {
+                assert_eq!(arenas, Some(std::ffi::OsStr::new("1")));
+            } else {
+                assert_eq!(arenas, None, "the user's own value is inherited");
+            }
+        }
     }
 
     #[test]
